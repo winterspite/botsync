@@ -1,0 +1,26 @@
+// Secrets and deployment-specific settings are not declared in a committed wrangler config,
+// so they are merged into the generated Env here.
+interface Env {
+  /** Comma-separated emails allowed to use the web UI. */
+  ALLOWED_EMAILS?: string;
+  PEER_A_TOKEN?: string;
+  PEER_B_TOKEN?: string;
+  /** Optional rotation tokens, accepted alongside the current tokens. */
+  PEER_A_TOKEN_NEXT?: string;
+  PEER_B_TOKEN_NEXT?: string;
+  PEER_A_WEBHOOK_URL?: string;
+  PEER_A_WEBHOOK_SECRET?: string;
+  PEER_B_WEBHOOK_URL?: string;
+  PEER_B_WEBHOOK_SECRET?: string;
+  /** e.g. "your-team.cloudflareaccess.com" */
+  ACCESS_TEAM_DOMAIN?: string;
+  /** AUD tag of the Access application protecting the UI. */
+  ACCESS_AUD?: string;
+  MAX_SKEW_SECONDS?: string;
+  RATE_LIMIT_PER_MINUTE?: string;
+  WEBHOOK_TIMEOUT_MS?: string;
+  DEFAULT_TTL_SECONDS?: string;
+  MAX_TTL_SECONDS?: string;
+  MAX_HOPS_PER_THREAD?: string;
+  RETENTION_SECONDS?: string;
+}

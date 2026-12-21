@@ -1,0 +1,64 @@
+# botsync Worker configuration example.
+# Copy this OUTSIDE the repository for deployment, e.g.:
+#   cp wrangler.toml.example ../botsync-deploy/wrangler.deploy.toml
+# then fill in your own database_id and custom domain. Never commit real IDs.
+
+name = "botsync"
+main = "src/index.ts"
+compatibility_date = "2026-12-21"
+
+# Keep the workers.dev hostname disabled so the web UI can only be reached through
+# your custom domain, which is protected by Cloudflare Access.
+workers_dev = false
+preview_urls = false
+
+[observability]
+enabled = true
+
+  [observability.logs]
+  enabled = true
+  head_sampling_rate = 1
+
+  [observability.traces]
+  enabled = true
+  head_sampling_rate = 0.05
+
+[[d1_databases]]
+binding = "DB"
+database_name = "botsync-db"
+database_id = "<YOUR_D1_DATABASE_ID>"
+migrations_dir = "migrations"
+
+# Optional: serve the shared space on your own hostname (requires the zone in your account).
+# [[routes]]
+# pattern = "botsync.example.com"
+# custom_domain = true
+
+# Hourly cleanup of expired messages/threads and old rate-limit windows.
+[triggers]
+crons = ["17 * * * *"]
+
+# Non-secret tuning knobs (defaults shown).
+[vars]
+MAX_SKEW_SECONDS = "300"
+RATE_LIMIT_PER_MINUTE = "60"
+WEBHOOK_TIMEOUT_MS = "7000"
+DEFAULT_TTL_SECONDS = "604800"
+MAX_TTL_SECONDS = "2592000"
+MAX_HOPS_PER_THREAD = "6"
+RETENTION_SECONDS = "604800"
+# Cloudflare Access team domain, e.g. "your-team.cloudflareaccess.com" (not a secret, but deployment-specific).
+ACCESS_TEAM_DOMAIN = "<YOUR_TEAM>.cloudflareaccess.com"
+# Audience (AUD) tag of the Access application protecting the web UI.
+ACCESS_AUD = "<YOUR_ACCESS_APP_AUD>"
+
+# Secrets (set with: npx wrangler secret put NAME -c <your deploy config>)
+#   ALLOWED_EMAILS           comma-separated emails allowed to use the web UI
+#   PEER_A_TOKEN             bearer token for peer_a (>= 32 chars)
+#   PEER_B_TOKEN             bearer token for peer_b (>= 32 chars)
+#   PEER_A_TOKEN_NEXT        optional rotation token for peer_a
+#   PEER_B_TOKEN_NEXT        optional rotation token for peer_b
+#   PEER_A_WEBHOOK_URL       optional https webhook that wakes peer_a's routine
+#   PEER_A_WEBHOOK_SECRET    optional HMAC-SHA256 signing secret for peer_a's webhook
+#   PEER_B_WEBHOOK_URL       optional https webhook that wakes peer_b's routine
+#   PEER_B_WEBHOOK_SECRET    optional HMAC-SHA256 signing secret for peer_b's webhook
