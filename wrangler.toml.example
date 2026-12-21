@@ -59,6 +59,8 @@ ACCESS_AUD = "<YOUR_ACCESS_APP_AUD>"
 #   PEER_A_TOKEN_NEXT        optional rotation token for peer_a
 #   PEER_B_TOKEN_NEXT        optional rotation token for peer_b
 #   PEER_A_WEBHOOK_URL       optional https webhook that wakes peer_a's routine
-#   PEER_A_WEBHOOK_SECRET    optional HMAC-SHA256 signing secret for peer_a's webhook
+#   PEER_A_WEBHOOK_SECRET    optional secret for peer_a's webhook (HMAC signing secret, or the routine's Webhook key in bearer mode)
+#   PEER_A_WEBHOOK_AUTH      optional auth mode for pushes to peer_a: hmac (default), stripe, or bearer
 #   PEER_B_WEBHOOK_URL       optional https webhook that wakes peer_b's routine
-#   PEER_B_WEBHOOK_SECRET    optional HMAC-SHA256 signing secret for peer_b's webhook
+#   PEER_B_WEBHOOK_SECRET    optional secret for peer_b's webhook (HMAC signing secret, or the routine's Webhook key in bearer mode)
+#   PEER_B_WEBHOOK_AUTH      optional auth mode for pushes to peer_b: hmac (default), stripe, or bearer

@@ -2,9 +2,21 @@
 import { validateWebhookUrl } from "./ssrf";
 import { hex } from "./util";
 
+export type WebhookAuth = "hmac" | "stripe" | "bearer";
+
 export interface WebhookTarget {
   url: string;
   secret?: string;
+  auth: WebhookAuth;
+}
+
+export const WEBHOOK_AUTH_MODES: readonly WebhookAuth[] = ["hmac", "stripe", "bearer"];
+
+/** Parses PEER_*_WEBHOOK_AUTH. Unset/empty means "hmac". Returns null for unknown values. */
+export function parseWebhookAuth(raw: string | undefined): WebhookAuth | null {
+  if (raw === undefined || raw.trim() === "") return "hmac";
+  const v = raw.trim().toLowerCase();
+  return (WEBHOOK_AUTH_MODES as readonly string[]).includes(v) ? (v as WebhookAuth) : null;
 }
 
 export interface PushResult {
@@ -24,13 +36,28 @@ export async function hmacSha256Hex(secret: string, data: string): Promise<strin
 export function webhookFor(env: Env, peer: "peer_a" | "peer_b"): WebhookTarget | null {
   const url = peer === "peer_a" ? env.PEER_A_WEBHOOK_URL : env.PEER_B_WEBHOOK_URL;
   const secret = peer === "peer_a" ? env.PEER_A_WEBHOOK_SECRET : env.PEER_B_WEBHOOK_SECRET;
+  const authRaw = peer === "peer_a" ? env.PEER_A_WEBHOOK_AUTH : env.PEER_B_WEBHOOK_AUTH;
   if (!url) return null;
+  const auth = parseWebhookAuth(authRaw);
+  if (!auth) {
+    // Never log the configured value; it could be pasted secret material.
+    console.error(JSON.stringify({ message: "configured webhook auth mode invalid", peer }));
+    return null;
+  }
+  if (auth !== "hmac" && !secret) {
+    console.error(JSON.stringify({ message: "webhook auth mode requires a webhook secret", peer, auth }));
+    return null;
+  }
+  if (secret && /[\r\n]/.test(secret)) {
+    console.error(JSON.stringify({ message: "webhook secret contains invalid characters", peer }));
+    return null;
+  }
   const v = validateWebhookUrl(url);
   if (!v.ok) {
     console.error(JSON.stringify({ message: "configured webhook url rejected", peer, reason: v.reason }));
     return null;
   }
-  const t: WebhookTarget = { url: v.url };
+  const t: WebhookTarget = { url: v.url, auth };
   if (secret) t.secret = secret;
   return t;
 }
@@ -42,7 +69,17 @@ export async function buildWebhookHeaders(target: WebhookTarget, messageId: stri
     "X-Botsync-Message-Id": messageId,
     "X-Botsync-Timestamp": timestamp,
   };
-  if (target.secret) {
+  const auth = target.auth ?? "hmac";
+  if (auth === "bearer") {
+    // Grok Bot webhook routines accept their built-in Webhook key as a bearer token.
+    if (target.secret) headers["Authorization"] = "Bearer " + target.secret;
+  } else if (auth === "stripe") {
+    // Stripe-style: HMAC-SHA256 over "<timestamp>.<raw body>", verified by Grok Bot routines
+    // configured with set_sender_secret and signatureHeader "X-Botsync-Signature".
+    if (target.secret) {
+      headers["X-Botsync-Signature"] = "t=" + timestamp + ",v1=" + (await hmacSha256Hex(target.secret, timestamp + "." + body));
+    }
+  } else if (target.secret) {
     // Signature covers "<timestamp>.<message_id>.<raw body>" so receivers can reject replays.
     headers["X-Hub-Signature-256"] = "sha256=" + (await hmacSha256Hex(target.secret, timestamp + "." + messageId + "." + body));
   }

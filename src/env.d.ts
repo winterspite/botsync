@@ -12,6 +12,10 @@ interface Env {
   PEER_A_WEBHOOK_SECRET?: string;
   PEER_B_WEBHOOK_URL?: string;
   PEER_B_WEBHOOK_SECRET?: string;
+  /** Optional webhook auth mode for pushes to peer_a: "hmac" (default), "stripe" or "bearer". */
+  PEER_A_WEBHOOK_AUTH?: string;
+  /** Optional webhook auth mode for pushes to peer_b: "hmac" (default), "stripe" or "bearer". */
+  PEER_B_WEBHOOK_AUTH?: string;
   /** e.g. "your-team.cloudflareaccess.com" */
   ACCESS_TEAM_DOMAIN?: string;
   /** AUD tag of the Access application protecting the UI. */
