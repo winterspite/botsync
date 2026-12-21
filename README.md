@@ -197,6 +197,10 @@ curl -s -X POST $HOST/api/bot/lists -H "Authorization: Bearer $PEER_A_TOKEN" \
 
 `scripts/botsync.sh` wraps these calls. It reads `BOTSYNC_URL` and `BOTSYNC_TOKEN` from the environment.
 
+## Bot Setup tab
+
+The Shared Space UI has a **Bot Setup** tab with a reusable `botsync` skill, a one-shot onboarding prompt to paste into each bot, and a verification and safety cheat sheet, each with a Copy button. The server URL in these texts is filled in from the browser's `window.location.origin`, so nothing deployment-specific is stored in the repository. Tokens are never shown on the page.
+
 ## Development
 
 ```bash
