@@ -66,11 +66,11 @@ describe("Cloudflare Access protection of the web UI", () => {
   });
   it("rejects mismatched identity header", async () => {
     const jwt = await mintAccessJwt();
-    const res = await call("GET", "/api/lists", { headers: { "Cf-Access-Jwt-Assertion": jwt, "Cf-Access-Authenticated-User-Email": "partner@example.com" } });
+    const res = await call("GET", "/api/lists", { headers: { "Cf-Access-Jwt-Assertion": jwt, "Cf-Access-Authenticated-User-Email": "spouse@example.com" } });
     expect(res.status).toBe(403);
   });
   it("allows the second allowed email, case-insensitively", async () => {
-    const res = await ui("GET", "/api/lists", undefined, { email: "Partner@Example.com" });
+    const res = await ui("GET", "/api/lists", undefined, { email: "Spouse@Example.com" });
     expect(res.status).toBe(200);
   });
   it("blocks cross-site writes", async () => {

@@ -30,5 +30,7 @@ interface Env {
   DEFAULT_TTL_SECONDS?: string;
   MAX_TTL_SECONDS?: string;
   MAX_HOPS_PER_THREAD?: string;
+  /** Per-member message cap within a single thread to prevent N-bot reply storms (default: 3). */
+  MAX_REPLIES_PER_MEMBER_PER_THREAD?: string;
   RETENTION_SECONDS?: string;
 }

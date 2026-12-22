@@ -1,11 +1,40 @@
-// Authentication: bot bearer tokens and Cloudflare Access identity for the web UI.
+// Authentication: bot bearer tokens (D1 members + legacy env fallback) and Cloudflare Access identity for the web UI.
+import { isValidRole, parseScopesJson, ROLE_DEFAULT_SCOPES, type Role, type Scope } from "./scopes";
 import { sha256Hex, timingSafeEqualStrings } from "./util";
 
 export type PeerId = "peer_a" | "peer_b";
 export const PEERS: readonly PeerId[] = ["peer_a", "peer_b"];
 
+export function isLegacyPeer(id: string): id is PeerId {
+  return id === "peer_a" || id === "peer_b";
+}
+
 export function otherPeer(p: PeerId): PeerId {
   return p === "peer_a" ? "peer_b" : "peer_a";
+}
+
+export interface AuthenticatedMember {
+  id: string;
+  display_name: string;
+  role: Role;
+  scopes: Scope[];
+  source: "paired" | "env";
+}
+
+export interface MemberRow {
+  id: string;
+  display_name: string;
+  role: string;
+  scopes_json: string;
+  token_hash: string | null;
+  prev_token_hash: string | null;
+  webhook_url: string | null;
+  webhook_secret_enc: string | null;
+  webhook_auth: string | null;
+  paired_at: number | null;
+  paired_by: string | null;
+  revoked_at: number | null;
+  created_at: number;
 }
 
 function bearerToken(request: Request): string | null {
@@ -30,12 +59,12 @@ export function botApiConfigured(env: Env): boolean {
   return new Set(all).size === all.length;
 }
 
-/** True if either env peer tokens are configured OR at least one active paired credential exists in D1. */
+/** True if either env peer tokens are configured OR at least one active paired member exists in D1. */
 export async function isBotApiConfigured(env: Env): Promise<boolean> {
   if (botApiConfigured(env)) return true;
   try {
     const row = await env.DB.prepare(
-      "SELECT 1 AS ok FROM peer_credentials WHERE revoked_at IS NULL AND token_hash != '' LIMIT 1",
+      "SELECT 1 AS ok FROM members WHERE revoked_at IS NULL AND token_hash IS NOT NULL AND token_hash != '' LIMIT 1",
     ).first<{ ok: number }>();
     return row !== null;
   } catch {
@@ -43,35 +72,90 @@ export async function isBotApiConfigured(env: Env): Promise<boolean> {
   }
 }
 
+function rowToMember(row: MemberRow, source: "paired" | "env"): AuthenticatedMember {
+  const role: Role = isValidRole(row.role) ? row.role : "guest";
+  return {
+    id: row.id,
+    display_name: row.display_name,
+    role,
+    scopes: parseScopesJson(row.scopes_json, role),
+    source,
+  };
+}
+
+function envMember(peer: PeerId): AuthenticatedMember {
+  return {
+    id: peer,
+    display_name: peer === "peer_a" ? "Peer A" : "Peer B",
+    role: "member",
+    scopes: [...ROLE_DEFAULT_SCOPES.member],
+    source: "env",
+  };
+}
+
 /**
- * Derives the peer identity strictly from which configured token matched.
- * Checks active D1 peer_credentials (constant-time SHA-256 hash comparison) first,
+ * Returns all active members that can send/receive messages:
+ * active D1 members with a paired token, plus env-backed peer_a / peer_b if configured.
+ */
+export async function listActiveMembers(env: Env): Promise<AuthenticatedMember[]> {
+  const byId = new Map<string, AuthenticatedMember>();
+  const envOk = botApiConfigured(env);
+  try {
+    const rows = await env.DB.prepare(
+      "SELECT * FROM members WHERE revoked_at IS NULL ORDER BY created_at ASC, id ASC",
+    ).all<MemberRow>();
+    for (const row of rows.results ?? []) {
+      const hasToken = typeof row.token_hash === "string" && row.token_hash.length === 64;
+      if (hasToken) {
+        byId.set(row.id, rowToMember(row, "paired"));
+      } else if (envOk && isLegacyPeer(row.id)) {
+        // Env-authenticated peer that stored a webhook row (token_hash NULL).
+        byId.set(row.id, rowToMember(row, "env"));
+      }
+    }
+  } catch {
+    // Fall through to env fallback.
+  }
+  if (envOk) {
+    for (const p of PEERS) {
+      if (!byId.has(p)) byId.set(p, envMember(p));
+    }
+  }
+  return Array.from(byId.values());
+}
+
+/**
+ * Derives the authenticated member strictly from which configured token matched.
+ * Checks active D1 members (constant-time SHA-256 hash comparison) first,
  * then falls back to env vars (PEER_A_TOKEN, PEER_B_TOKEN, *_NEXT) for backwards compatibility.
  */
-export async function authenticatePeer(request: Request, env: Env): Promise<PeerId | null> {
+export async function authenticateMember(request: Request, env: Env): Promise<AuthenticatedMember | null> {
   const presented = bearerToken(request);
   if (presented === null || !usable(presented)) return null;
 
-  // 1. Check active (non-revoked) D1 peer_credentials first.
+  // 1. Check active (non-revoked) D1 members first.
+  const activeRowsById = new Map<string, MemberRow>();
   try {
     const rows = await env.DB.prepare(
-      "SELECT peer, token_hash, prev_token_hash FROM peer_credentials WHERE revoked_at IS NULL",
-    ).all<{ peer: PeerId; token_hash: string; prev_token_hash: string | null }>();
-    if (rows.results.length > 0) {
+      "SELECT * FROM members WHERE revoked_at IS NULL",
+    ).all<MemberRow>();
+    const results = rows.results ?? [];
+    for (const r of results) activeRowsById.set(r.id, r);
+    if (results.length > 0) {
       const presentedHash = await sha256Hex(presented);
-      let d1Matched: PeerId | null = null;
-      for (const row of rows.results) {
-        const curOk = row.token_hash.length === 64 && (await timingSafeEqualStrings(presentedHash, row.token_hash));
+      let d1Matched: MemberRow | null = null;
+      for (const row of results) {
+        const curOk = typeof row.token_hash === "string" && row.token_hash.length === 64 && (await timingSafeEqualStrings(presentedHash, row.token_hash));
         const prevOk =
           typeof row.prev_token_hash === "string" &&
           row.prev_token_hash.length === 64 &&
           (await timingSafeEqualStrings(presentedHash, row.prev_token_hash));
-        if (curOk || prevOk) d1Matched = row.peer;
+        if (curOk || prevOk) d1Matched = row;
       }
-      if (d1Matched) return d1Matched;
+      if (d1Matched) return rowToMember(d1Matched, "paired");
     }
   } catch {
-    // If peer_credentials table is unavailable, fall through to env tokens.
+    // If members table is unavailable, fall through to env tokens.
   }
 
   // 2. Fallback to env-configured peer tokens.
@@ -88,7 +172,16 @@ export async function authenticatePeer(request: Request, env: Env): Promise<Peer
     const eq = await timingSafeEqualStrings(presented, usable(token) ? token : "");
     if (eq && usable(token)) matched = peer;
   }
-  return matched;
+  if (!matched) return null;
+  const existingRow = activeRowsById.get(matched);
+  if (existingRow) return rowToMember(existingRow, "env");
+  return envMember(matched);
+}
+
+/** Backwards-compatible helper returning only the matched member id (when legacy peer). */
+export async function authenticatePeer(request: Request, env: Env): Promise<PeerId | null> {
+  const m = await authenticateMember(request, env);
+  return m && isLegacyPeer(m.id) ? m.id : null;
 }
 
 // ---------------------------------------------------------------------------

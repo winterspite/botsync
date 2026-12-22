@@ -72,7 +72,10 @@ describe("bot authentication", () => {
     await send(PEER_A_TOKEN, msg("fyi", { text: "hi" }));
     const res = await call("GET", "/api/bot/whoami", { token: PEER_B_TOKEN });
     const text = await res.text();
-    expect(JSON.parse(text)).toEqual({
+    expect(JSON.parse(text)).toMatchObject({
+      member_id: "peer_b",
+      display_name: "Peer B",
+      role: "member",
       peer: "peer_b",
       other_peer: "peer_a",
       webhook_configured: true,

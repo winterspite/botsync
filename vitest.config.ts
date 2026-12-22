@@ -23,7 +23,7 @@ export default defineConfig({
             PEER_B_WEBHOOK_SECRET: "webhook-signing-secret-b-000000",
             ACCESS_TEAM_DOMAIN: "testteam.cloudflareaccess.com",
             ACCESS_AUD: "test-aud-" + "0".repeat(16),
-            ALLOWED_EMAILS: "allowed@example.com, partner@example.com",
+            ALLOWED_EMAILS: "allowed@example.com, spouse@example.com",
             RATE_LIMIT_PER_MINUTE: "60",
           },
         },

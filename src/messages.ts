@@ -1,7 +1,8 @@
-// Bot-to-bot messages: send (+ webhook push), inbox, ack, threads, whoami.
-import { otherPeer, type PeerId } from "./auth";
+// Bot-to-bot messages: N-member send (+ parallel webhook fan-out), per-member inbox, ack, threads, whoami.
+import { isLegacyPeer, listActiveMembers, otherPeer, type AuthenticatedMember } from "./auth";
 import { applyMessage } from "./apply";
 import { formatIssues, messageSchema, threadResolveBody, type MessageInput } from "./schemas";
+import { requiredScopeForMessageType, requireScope } from "./scopes";
 import { readJsonBody } from "./space";
 import { audit, NotFoundError, VersionConflictError } from "./store";
 import { errorResponse, intSetting, iso, json, sha256Hex } from "./util";
@@ -14,6 +15,7 @@ export interface Settings {
   defaultTtlSeconds: number;
   maxTtlSeconds: number;
   maxHops: number;
+  maxRepliesPerMemberPerThread: number;
   retentionSeconds: number;
 }
 
@@ -26,6 +28,7 @@ export function settings(env: Env): Settings {
     defaultTtlSeconds: Math.min(intSetting(env.DEFAULT_TTL_SECONDS, 604_800, 60, 31_536_000), maxTtlSeconds),
     maxTtlSeconds,
     maxHops: intSetting(env.MAX_HOPS_PER_THREAD, 6, 1, 100),
+    maxRepliesPerMemberPerThread: intSetting(env.MAX_REPLIES_PER_MEMBER_PER_THREAD, 3, 1, 50),
     retentionSeconds: intSetting(env.RETENTION_SECONDS, 604_800, 600, 31_536_000),
   };
 }
@@ -33,8 +36,8 @@ export function settings(env: Env): Settings {
 interface MessageRow {
   seq: number;
   id: string;
-  sender: PeerId;
-  recipient: PeerId;
+  sender: string;
+  recipient: string;
   idempotency_key: string;
   payload_hash: string;
   type: string;
@@ -52,6 +55,23 @@ interface MessageRow {
   expires_at: number;
   pushed_at: number | null;
   acked_at: number | null;
+}
+
+interface DeliveryRow {
+  message_id: string;
+  recipient_id: string;
+  status: "pending" | "pushed" | "acked";
+  delivery: "not_attempted" | "inbox_only" | "delivered" | "failed" | null;
+  webhook_status: number | null;
+  pushed_at: number | null;
+  acked_at: number | null;
+}
+
+interface InboxRow extends MessageRow {
+  d_recipient_id: string;
+  d_status: "pending" | "pushed" | "acked";
+  d_delivery: "not_attempted" | "inbox_only" | "delivered" | "failed" | null;
+  d_acked_at: number | null;
 }
 
 interface ThreadRow {
@@ -108,19 +128,58 @@ export function messageOut(r: MessageRow) {
   };
 }
 
-function sendResult(r: MessageRow, duplicate: boolean) {
+function inboxMessageOut(r: InboxRow) {
   return {
     id: r.id,
+    from: r.sender,
+    to: r.recipient,
+    recipient_id: r.d_recipient_id,
+    type: r.type,
+    payload: JSON.parse(r.payload) as unknown,
     thread_id: r.thread_id,
     hop_count: r.hop_count,
+    no_reply: r.no_reply === 1,
+    requires_owner_confirmation: r.requires_owner_confirmation === 1,
+    applied: r.applied_entity_type ? { entity_type: r.applied_entity_type, entity_id: r.applied_entity_id } : null,
+    status: r.d_status,
+    webhook_status: r.d_delivery ?? r.webhook_status,
+    created_at: iso(r.created_at),
+    expires_at: iso(r.expires_at),
+    acked_at: iso(r.d_acked_at),
+  };
+}
+
+function sendResult(r: MessageRow, deliveries: DeliveryRow[], duplicate: boolean) {
+  return {
+    id: r.id,
+    to: r.recipient,
+    recipients: deliveries.map((d) => d.recipient_id),
+    thread_id: r.thread_id,
+    hop_count: r.hop_count,
+    no_reply: r.no_reply === 1,
     status: r.status,
     delivery: r.webhook_status,
     webhook_http_status: r.webhook_http_status,
+    deliveries: deliveries.map((d) => ({
+      recipient_id: d.recipient_id,
+      status: d.status,
+      delivery: d.delivery ?? "not_attempted",
+      webhook_http_status: d.webhook_status,
+      acked_at: iso(d.acked_at),
+    })),
     duplicate,
     applied: r.applied_entity_type ? { entity_type: r.applied_entity_type, entity_id: r.applied_entity_id } : null,
     created_at: iso(r.created_at),
     expires_at: iso(r.expires_at),
   };
+}
+
+async function getDeliveries(db: D1Database, messageId: string): Promise<DeliveryRow[]> {
+  const rows = await db
+    .prepare("SELECT * FROM message_deliveries WHERE message_id = ?1 ORDER BY recipient_id ASC")
+    .bind(messageId)
+    .all<DeliveryRow>();
+  return rows.results ?? [];
 }
 
 async function checkRateLimit(env: Env, actor: string, limit: number, now: number): Promise<number | null> {
@@ -157,12 +216,12 @@ function summarize(msg: MessageInput): string {
   }
 }
 
-export async function handleSend(request: Request, env: Env, peer: PeerId, s: Settings): Promise<Response> {
+export async function handleSend(request: Request, env: Env, member: AuthenticatedMember, s: Settings): Promise<Response> {
   const parsed = await readJsonBody(request, messageSchema);
   if (!parsed.ok) return parsed.response;
   const msg = parsed.value;
   const db = env.DB;
-  const recipient = otherPeer(peer);
+  const sender = member.id;
   const now = Date.now();
 
   if (Math.abs(Math.floor(now / 1000) - msg.timestamp) > s.maxSkewSeconds) {
@@ -172,7 +231,69 @@ export async function handleSend(request: Request, env: Env, peer: PeerId, s: Se
     return errorResponse(400, "invalid_request", "ttl_seconds exceeds the maximum of " + s.maxTtlSeconds);
   }
 
-  const retry = await checkRateLimit(env, peer, s.rateLimitPerMinute, now);
+  // ---- resolve target recipients ----
+  const activeMembers = await listActiveMembers(env);
+  const otherActive = activeMembers.filter((m) => m.id !== sender);
+  const otherIds = new Set(otherActive.map((m) => m.id));
+
+  let recipients: string[];
+  let isBroadcast: boolean;
+  let recipientCol: string;
+
+  if (msg.to === undefined) {
+    if (otherActive.length === 0) {
+      return errorResponse(400, "no_recipients", "no other active members are configured in this room");
+    }
+    if (otherActive.length === 1) {
+      recipients = [otherActive[0]!.id];
+      isBroadcast = false;
+      recipientCol = otherActive[0]!.id;
+    } else {
+      recipients = otherActive.map((m) => m.id);
+      isBroadcast = true;
+      recipientCol = "all";
+    }
+  } else if (msg.to === "all") {
+    if (otherActive.length === 0) {
+      return errorResponse(400, "no_recipients", "no other active members are configured in this room");
+    }
+    recipients = otherActive.map((m) => m.id);
+    isBroadcast = true;
+    recipientCol = "all";
+  } else if (typeof msg.to === "string") {
+    if (msg.to === sender) {
+      return errorResponse(400, "invalid_recipient", "cannot send a message to yourself");
+    }
+    if (!otherIds.has(msg.to)) {
+      return errorResponse(404, "recipient_not_found", "recipient member not found or inactive");
+    }
+    recipients = [msg.to];
+    isBroadcast = false;
+    recipientCol = msg.to;
+  } else {
+    const deduped = Array.from(new Set(msg.to)).filter((id) => id !== sender);
+    if (deduped.length === 0) {
+      return errorResponse(400, "invalid_recipient", "at least one recipient other than sender is required");
+    }
+    const missing = deduped.filter((id) => !otherIds.has(id));
+    if (missing.length > 0) {
+      return errorResponse(404, "recipient_not_found", "recipient member not found or inactive: " + missing.join(", "));
+    }
+    recipients = deduped;
+    isBroadcast = recipients.length > 1;
+    recipientCol = recipients.length === 1 ? recipients[0]! : "all";
+  }
+
+  // ---- enforce messaging & structured side-effect scopes ----
+  const sendScopeErr = requireScope(member.scopes, isBroadcast ? "messages:broadcast" : "messages:send");
+  if (sendScopeErr) return sendScopeErr;
+  const typeScope = requiredScopeForMessageType(msg.type);
+  if (typeScope) {
+    const typeScopeErr = requireScope(member.scopes, typeScope);
+    if (typeScopeErr) return typeScopeErr;
+  }
+
+  const retry = await checkRateLimit(env, sender, s.rateLimitPerMinute, now);
   if (retry !== null) return errorResponse(429, "rate_limited", "rate limit exceeded", { "Retry-After": String(retry) });
 
   const payloadJson = JSON.stringify(msg.payload);
@@ -180,6 +301,7 @@ export async function handleSend(request: Request, env: Env, peer: PeerId, s: Se
     JSON.stringify([
       msg.type,
       payloadJson,
+      msg.to ?? null,
       msg.thread_id ?? null,
       msg.ttl_seconds ?? null,
       msg.hop_count ?? null,
@@ -190,16 +312,17 @@ export async function handleSend(request: Request, env: Env, peer: PeerId, s: Se
 
   const existing = await db
     .prepare("SELECT * FROM messages WHERE sender = ?1 AND idempotency_key = ?2")
-    .bind(peer, msg.idempotency_key)
+    .bind(sender, msg.idempotency_key)
     .first<MessageRow>();
   if (existing) {
     if (existing.payload_hash !== payloadHash) {
       return errorResponse(409, "idempotency_conflict", "idempotency_key was already used with a different message");
     }
-    return json(200, sendResult(existing, true));
+    const existingDeliveries = await getDeliveries(db, existing.id);
+    return json(200, sendResult(existing, existingDeliveries, true));
   }
 
-  // ---- thread lifecycle + loop protection ----
+  // ---- thread lifecycle + loop & broadcast-storm protection ----
   const id = crypto.randomUUID();
   const threadId = msg.thread_id ?? id;
   const thread = msg.thread_id ? await getThread(db, threadId) : null;
@@ -221,17 +344,43 @@ export async function handleSend(request: Request, env: Env, peer: PeerId, s: Se
       return errorResponse(409, "hop_mismatch", "hop_count must be " + hop + " for this thread", {}, { expected_hop_count: hop });
     }
     if (hop > s.maxHops) {
-      await audit(db, { id: peer, kind: "bot" }, "message.loop_blocked", "thread", threadId, "Blocked message: thread exceeded " + s.maxHops + " hops", {
+      await audit(db, { id: sender, kind: "bot" }, "message.loop_blocked", "thread", threadId, "Blocked message: thread exceeded " + s.maxHops + " hops", {
         type: msg.type,
         hop_count: hop,
       });
       return errorResponse(429, "hop_limit_exceeded", "thread exceeded the maximum of " + s.maxHops + " hops; resolve it or start a new thread");
     }
+    const senderCountRow = await db
+      .prepare("SELECT COUNT(*) AS n FROM messages WHERE thread_id = ?1 AND sender = ?2")
+      .bind(threadId, sender)
+      .first<{ n: number }>();
+    const senderCount = senderCountRow?.n ?? 0;
+    if (senderCount >= s.maxRepliesPerMemberPerThread) {
+      await audit(
+        db,
+        { id: sender, kind: "bot" },
+        "message.loop_blocked",
+        "thread",
+        threadId,
+        "Blocked message: member exceeded " + s.maxRepliesPerMemberPerThread + " messages in thread",
+        {
+          type: msg.type,
+          member_thread_count: senderCount,
+          max_replies_per_member: s.maxRepliesPerMemberPerThread,
+        },
+      );
+      return errorResponse(
+        429,
+        "member_thread_limit_exceeded",
+        "member exceeded the maximum of " + s.maxRepliesPerMemberPerThread + " messages in this thread",
+      );
+    }
   }
 
   const ttl = msg.ttl_seconds ?? s.defaultTtlSeconds;
   const expiresAt = now + ttl * 1000;
-  const noReply = msg.no_reply === true ? 1 : 0;
+  // Broadcasts default no_reply: true unless explicitly set no_reply: false to prevent N^2 reply storms.
+  const noReply = msg.no_reply !== undefined ? (msg.no_reply ? 1 : 0) : isBroadcast ? 1 : 0;
   const needsConfirm = msg.requires_owner_confirmation === true ? 1 : 0;
 
   const insert = await db
@@ -239,30 +388,43 @@ export async function handleSend(request: Request, env: Env, peer: PeerId, s: Se
       "INSERT INTO messages (id, sender, recipient, idempotency_key, payload_hash, type, payload, thread_id, hop_count, no_reply, requires_owner_confirmation, status, webhook_status, created_at, expires_at) " +
         "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', 'not_attempted', ?12, ?13) ON CONFLICT (sender, idempotency_key) DO NOTHING",
     )
-    .bind(id, peer, recipient, msg.idempotency_key, payloadHash, msg.type, payloadJson, threadId, hop, noReply, needsConfirm, now, expiresAt)
+    .bind(id, sender, recipientCol, msg.idempotency_key, payloadHash, msg.type, payloadJson, threadId, hop, noReply, needsConfirm, now, expiresAt)
     .run();
   if (insert.meta.changes === 0) {
     const winner = await db
       .prepare("SELECT * FROM messages WHERE sender = ?1 AND idempotency_key = ?2")
-      .bind(peer, msg.idempotency_key)
+      .bind(sender, msg.idempotency_key)
       .first<MessageRow>();
-    if (winner && winner.payload_hash === payloadHash) return json(200, sendResult(winner, true));
+    if (winner && winner.payload_hash === payloadHash) {
+      const winnerDeliveries = await getDeliveries(db, winner.id);
+      return json(200, sendResult(winner, winnerDeliveries, true));
+    }
     return errorResponse(409, "idempotency_conflict", "idempotency_key was already used with a different message");
   }
 
-  await db
-    .prepare(
-      "INSERT INTO threads (id, status, hops, no_reply, created_by, created_at, updated_at, expires_at) VALUES (?1, 'open', ?2, ?3, ?4, ?5, ?5, ?6) " +
-        "ON CONFLICT (id) DO UPDATE SET hops = MAX(threads.hops, excluded.hops), no_reply = excluded.no_reply, updated_at = excluded.updated_at, " +
-        "expires_at = MAX(threads.expires_at, excluded.expires_at)",
-    )
-    .bind(threadId, hop, noReply, peer, now, expiresAt)
-    .run();
+  // Insert per-recipient delivery rows + update thread state in a batch.
+  const batchStmts: D1PreparedStatement[] = recipients.map((rId) =>
+    db
+      .prepare(
+        "INSERT INTO message_deliveries (message_id, recipient_id, status, delivery) VALUES (?1, ?2, 'pending', 'not_attempted')",
+      )
+      .bind(id, rId),
+  );
+  batchStmts.push(
+    db
+      .prepare(
+        "INSERT INTO threads (id, status, hops, no_reply, created_by, created_at, updated_at, expires_at) VALUES (?1, 'open', ?2, ?3, ?4, ?5, ?5, ?6) " +
+          "ON CONFLICT (id) DO UPDATE SET hops = MAX(threads.hops, excluded.hops), no_reply = excluded.no_reply, updated_at = excluded.updated_at, " +
+          "expires_at = MAX(threads.expires_at, excluded.expires_at)",
+      )
+      .bind(threadId, hop, noReply, sender, now, expiresAt),
+  );
+  await db.batch(batchStmts);
 
   // ---- apply structured updates to shared state ----
   let applyError: Response | null = null;
   try {
-    const applied = await applyMessage(db, { id: peer, kind: "bot" }, msg);
+    const applied = await applyMessage(db, { id: sender, kind: "bot" }, msg);
     if (applied) {
       await db
         .prepare("UPDATE messages SET applied_entity_type = ?2, applied_entity_id = ?3 WHERE id = ?1")
@@ -284,61 +446,106 @@ export async function handleSend(request: Request, env: Env, peer: PeerId, s: Se
     }
   }
 
-  // ---- webhook push to the recipient ----
-  const target = await resolveWebhookFor(env, recipient);
-  let delivery: MessageRow["webhook_status"];
-  let httpStatus: number | null = null;
-  if (!target) {
-    delivery = "inbox_only";
-    await db.prepare("UPDATE messages SET webhook_status = 'inbox_only' WHERE id = ?1").bind(id).run();
-  } else {
-    const row = await db.prepare("SELECT * FROM messages WHERE id = ?1").bind(id).first<MessageRow>();
-    const result = await pushWebhook(target, id, { type: "botsync.message", message: row ? messageOut(row) : null }, s.webhookTimeoutMs);
-    httpStatus = result.httpStatus ?? null;
-    if (result.delivered) {
-      delivery = "delivered";
+  // ---- parallel webhook fan-out across recipients ----
+  const currentRow = await db.prepare("SELECT * FROM messages WHERE id = ?1").bind(id).first<MessageRow>();
+  const basePayload = currentRow ? messageOut(currentRow) : null;
+
+  const fanoutResults = await Promise.allSettled(
+    recipients.map(async (rId) => {
+      const target = await resolveWebhookFor(env, rId);
+      if (!target) {
+        await db
+          .prepare("UPDATE message_deliveries SET delivery = 'inbox_only' WHERE message_id = ?1 AND recipient_id = ?2")
+          .bind(id, rId)
+          .run();
+        return { recipientId: rId, delivery: "inbox_only" as const, httpStatus: null as number | null };
+      }
+      const pushBody = {
+        type: "botsync.message",
+        message: basePayload ? { ...basePayload, recipient_id: rId } : null,
+      };
+      const result = await pushWebhook(target, id, pushBody, s.webhookTimeoutMs);
+      const httpStatus = result.httpStatus ?? null;
+      if (result.delivered) {
+        await db
+          .prepare(
+            "UPDATE message_deliveries SET delivery = 'delivered', webhook_status = ?3, pushed_at = ?4, status = CASE WHEN status = 'pending' THEN 'pushed' ELSE status END WHERE message_id = ?1 AND recipient_id = ?2",
+          )
+          .bind(id, rId, httpStatus, Date.now())
+          .run();
+        return { recipientId: rId, delivery: "delivered" as const, httpStatus };
+      }
       await db
-        .prepare(
-          "UPDATE messages SET webhook_status = 'delivered', webhook_http_status = ?2, pushed_at = ?3, status = CASE WHEN status = 'pending' THEN 'pushed' ELSE status END WHERE id = ?1",
-        )
-        .bind(id, httpStatus, Date.now())
+        .prepare("UPDATE message_deliveries SET delivery = 'failed', webhook_status = ?3 WHERE message_id = ?1 AND recipient_id = ?2")
+        .bind(id, rId, httpStatus)
         .run();
+      return { recipientId: rId, delivery: "failed" as const, httpStatus };
+    }),
+  );
+
+  let anyDelivered = false;
+  let anyFailed = false;
+  let singleHttpStatus: number | null = null;
+  for (const r of fanoutResults) {
+    if (r.status === "fulfilled") {
+      if (r.value.delivery === "delivered") anyDelivered = true;
+      else if (r.value.delivery === "failed") anyFailed = true;
+      if (recipients.length === 1) singleHttpStatus = r.value.httpStatus;
     } else {
-      delivery = "failed";
-      await db.prepare("UPDATE messages SET webhook_status = 'failed', webhook_http_status = ?2 WHERE id = ?1").bind(id, httpStatus).run();
+      anyFailed = true;
     }
+  }
+
+  let aggDelivery: MessageRow["webhook_status"];
+  if (anyDelivered) {
+    aggDelivery = "delivered";
+    await db
+      .prepare(
+        "UPDATE messages SET webhook_status = 'delivered', webhook_http_status = ?2, pushed_at = ?3, status = CASE WHEN status = 'pending' THEN 'pushed' ELSE status END WHERE id = ?1",
+      )
+      .bind(id, singleHttpStatus, Date.now())
+      .run();
+  } else if (anyFailed) {
+    aggDelivery = "failed";
+    await db.prepare("UPDATE messages SET webhook_status = 'failed', webhook_http_status = ?2 WHERE id = ?1").bind(id, singleHttpStatus).run();
+  } else {
+    aggDelivery = "inbox_only";
+    await db.prepare("UPDATE messages SET webhook_status = 'inbox_only' WHERE id = ?1").bind(id).run();
   }
 
   await audit(
     db,
-    { id: peer, kind: "bot" },
+    { id: sender, kind: "bot" },
     "message.send",
     "message",
     id,
-    summarize(msg) + " -> " + recipient,
+    summarize(msg) + " -> " + (isBroadcast ? recipientCol + " (" + recipients.length + ")" : recipients[0]),
     {
       type: msg.type,
-      to: recipient,
+      to: recipientCol,
+      recipients,
       thread_id: threadId,
       hop_count: hop,
       no_reply: noReply === 1,
       requires_owner_confirmation: needsConfirm === 1,
-      delivery,
-      webhook_http_status: httpStatus,
+      delivery: aggDelivery,
+      webhook_http_status: singleHttpStatus,
       apply_failed: applyError !== null,
     },
   );
 
   if (applyError) return applyError;
-  const row = await db.prepare("SELECT * FROM messages WHERE id = ?1").bind(id).first<MessageRow>();
+  const [row, deliveries] = await Promise.all([
+    db.prepare("SELECT * FROM messages WHERE id = ?1").bind(id).first<MessageRow>(),
+    getDeliveries(db, id),
+  ]);
   if (!row) return errorResponse(500, "internal_error", "internal error");
-  return json(row.status === "pushed" ? 201 : 202, sendResult(row, false));
+  return json(row.status === "pushed" ? 201 : 202, sendResult(row, deliveries, false));
 }
-
 
 const THREAD_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
-export async function handleInbox(url: URL, env: Env, peer: PeerId): Promise<Response> {
+export async function handleInbox(url: URL, env: Env, member: AuthenticatedMember): Promise<Response> {
   const params = url.searchParams;
   for (const k of params.keys()) {
     if (!["limit", "cursor", "thread_id", "type", "include_acked"].includes(k)) {
@@ -366,16 +573,18 @@ export async function handleInbox(url: URL, env: Env, peer: PeerId): Promise<Res
   }
   const includeAcked = params.get("include_acked") === "1";
   const rows = await env.DB.prepare(
-    "SELECT * FROM messages WHERE recipient = ?1 AND (?2 = 1 OR status IN ('pending', 'pushed')) AND expires_at > ?3 AND seq > ?4 " +
-      "AND (?5 IS NULL OR thread_id = ?5) AND (?6 IS NULL OR type = ?6) ORDER BY seq ASC LIMIT ?7",
+    "SELECT m.*, d.recipient_id AS d_recipient_id, d.status AS d_status, d.delivery AS d_delivery, d.acked_at AS d_acked_at " +
+      "FROM messages m INNER JOIN message_deliveries d ON d.message_id = m.id " +
+      "WHERE d.recipient_id = ?1 AND (?2 = 1 OR d.status IN ('pending', 'pushed')) AND m.expires_at > ?3 AND m.seq > ?4 " +
+      "AND (?5 IS NULL OR m.thread_id = ?5) AND (?6 IS NULL OR m.type = ?6) ORDER BY m.seq ASC LIMIT ?7",
   )
-    .bind(peer, includeAcked ? 1 : 0, Date.now(), cursor, threadId, type, limit + 1)
-    .all<MessageRow>();
+    .bind(member.id, includeAcked ? 1 : 0, Date.now(), cursor, threadId, type, limit + 1)
+    .all<InboxRow>();
   const all = rows.results ?? [];
   const page = all.slice(0, limit);
   const last = page[page.length - 1];
   return json(200, {
-    messages: page.map(messageOut),
+    messages: page.map(inboxMessageOut),
     next_cursor: all.length > limit && last ? encodeCursor(last.seq) : null,
   });
 }
@@ -397,29 +606,68 @@ export function decodeCursor(c: string): number | null {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-export async function handleAck(env: Env, peer: PeerId, id: string): Promise<Response> {
+export async function handleAck(env: Env, member: AuthenticatedMember, id: string): Promise<Response> {
   if (!UUID_RE.test(id)) return errorResponse(404, "not_found", "message not found");
   const now = Date.now();
-  const updated = await env.DB.prepare(
-    "UPDATE messages SET status = 'acked', acked_at = ?3 WHERE id = ?1 AND recipient = ?2 AND status IN ('pending', 'pushed') AND expires_at > ?3",
+  const row = await env.DB.prepare(
+    "SELECT m.id, m.type, m.thread_id, m.expires_at, d.status AS d_status, d.acked_at AS d_acked_at " +
+      "FROM messages m INNER JOIN message_deliveries d ON d.message_id = m.id " +
+      "WHERE m.id = ?1 AND d.recipient_id = ?2",
   )
-    .bind(id, peer, now)
-    .run();
-  const row = await env.DB.prepare("SELECT * FROM messages WHERE id = ?1").bind(id).first<MessageRow>();
+    .bind(id, member.id)
+    .first<{
+      id: string;
+      type: string;
+      thread_id: string;
+      expires_at: number;
+      d_status: "pending" | "pushed" | "acked";
+      d_acked_at: number | null;
+    }>();
   // Same 404 for missing and not-yours, to avoid leaking existence.
-  if (!row || row.recipient !== peer || row.expires_at <= now) return errorResponse(404, "not_found", "message not found");
+  if (!row || row.expires_at <= now) return errorResponse(404, "not_found", "message not found");
+
+  const updated = await env.DB.prepare(
+    "UPDATE message_deliveries SET status = 'acked', acked_at = ?3 WHERE message_id = ?1 AND recipient_id = ?2 AND status IN ('pending', 'pushed')",
+  )
+    .bind(id, member.id, now)
+    .run();
+
   if (updated.meta.changes > 0) {
-    await audit(env.DB, { id: peer, kind: "bot" }, "message.ack", "message", id, "Acknowledged message " + row.type, { thread_id: row.thread_id });
+    // If all deliveries for this message are now acked, mark the parent message acked too.
+    const remaining = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM message_deliveries WHERE message_id = ?1 AND status != 'acked'",
+    )
+      .bind(id)
+      .first<{ n: number }>();
+    if ((remaining?.n ?? 0) === 0) {
+      await env.DB.prepare("UPDATE messages SET status = 'acked', acked_at = ?2 WHERE id = ?1").bind(id, now).run();
+    }
+    await audit(env.DB, { id: member.id, kind: "bot" }, "message.ack", "message", id, "Acknowledged message " + row.type, {
+      thread_id: row.thread_id,
+    });
   }
-  return json(200, { id: row.id, status: row.status, acked_at: iso(row.acked_at), already_acked: updated.meta.changes === 0 });
+
+  const after = await env.DB.prepare(
+    "SELECT status, acked_at FROM message_deliveries WHERE message_id = ?1 AND recipient_id = ?2",
+  )
+    .bind(id, member.id)
+    .first<{ status: string; acked_at: number | null }>();
+
+  return json(200, {
+    id: row.id,
+    status: after?.status ?? "acked",
+    acked_at: iso(after?.acked_at ?? now),
+    already_acked: updated.meta.changes === 0,
+  });
 }
 
 /** Sender checks delivery/ack status of a message it sent. */
-export async function handleSentStatus(env: Env, peer: PeerId, id: string): Promise<Response> {
+export async function handleSentStatus(env: Env, member: AuthenticatedMember, id: string): Promise<Response> {
   if (!UUID_RE.test(id)) return errorResponse(404, "not_found", "message not found");
-  const row = await env.DB.prepare("SELECT * FROM messages WHERE id = ?1 AND sender = ?2").bind(id, peer).first<MessageRow>();
+  const row = await env.DB.prepare("SELECT * FROM messages WHERE id = ?1 AND sender = ?2").bind(id, member.id).first<MessageRow>();
   if (!row) return errorResponse(404, "not_found", "message not found");
-  return json(200, sendResult(row, false));
+  const deliveries = await getDeliveries(env.DB, id);
+  return json(200, sendResult(row, deliveries, false));
 }
 
 export async function handleThreadGet(env: Env, id: string): Promise<Response> {
@@ -469,19 +717,46 @@ export async function handleThreadResolve(request: Request, env: Env, actor: { i
   return json(200, { thread: after ? threadOut(after, now) : null });
 }
 
-export async function handleWhoami(env: Env, peer: PeerId): Promise<Response> {
-  const row = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM messages WHERE recipient = ?1 AND status IN ('pending', 'pushed') AND expires_at > ?2",
-  )
-    .bind(peer, Date.now())
-    .first<{ n: number }>();
-  return json(200, {
-    peer,
-    other_peer: otherPeer(peer),
-    webhook_configured: (await resolveWebhookFor(env, peer)) !== null,
-    other_peer_webhook_configured: (await resolveWebhookFor(env, otherPeer(peer))) !== null,
-    pending_inbox_count: row?.n ?? 0,
-  });
+export async function handleWhoami(env: Env, member: AuthenticatedMember): Promise<Response> {
+  const [inboxRow, activeMembers, myHook] = await Promise.all([
+    env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM message_deliveries d INNER JOIN messages m ON m.id = d.message_id " +
+        "WHERE d.recipient_id = ?1 AND d.status IN ('pending', 'pushed') AND m.expires_at > ?2",
+    )
+      .bind(member.id, Date.now())
+      .first<{ n: number }>(),
+    listActiveMembers(env),
+    resolveWebhookFor(env, member.id),
+  ]);
+
+  const memberSummaries = await Promise.all(
+    activeMembers.map(async (m) => ({
+      id: m.id,
+      display_name: m.display_name,
+      role: m.role,
+      webhook_configured: (await resolveWebhookFor(env, m.id)) !== null,
+    })),
+  );
+
+  const base: Record<string, unknown> = {
+    member_id: member.id,
+    display_name: member.display_name,
+    role: member.role,
+    scopes: member.scopes,
+    webhook_configured: myHook !== null,
+    pending_inbox_count: inboxRow?.n ?? 0,
+    members: memberSummaries,
+  };
+
+  // Backwards-compatible 2-peer fields when member is peer_a or peer_b.
+  if (isLegacyPeer(member.id)) {
+    const other = otherPeer(member.id);
+    base.peer = member.id;
+    base.other_peer = other;
+    base.other_peer_webhook_configured = (await resolveWebhookFor(env, other)) !== null;
+  }
+
+  return json(200, base);
 }
 
 export async function cleanup(env: Env, now = Date.now()): Promise<void> {
@@ -489,6 +764,7 @@ export async function cleanup(env: Env, now = Date.now()): Promise<void> {
   const cutoff = now - s.retentionSeconds * 1000;
   await env.DB.batch([
     env.DB.prepare("DELETE FROM messages WHERE expires_at <= ?1").bind(cutoff),
+    env.DB.prepare("DELETE FROM message_deliveries WHERE message_id NOT IN (SELECT id FROM messages)"),
     env.DB.prepare("DELETE FROM threads WHERE expires_at <= ?1").bind(cutoff),
     env.DB.prepare("DELETE FROM bot_activity WHERE created_at <= ?1").bind(now - Math.max(s.retentionSeconds, 2_592_000) * 1000),
     env.DB.prepare("DELETE FROM rate_limits WHERE window_start < ?1").bind(now - 3_600_000),

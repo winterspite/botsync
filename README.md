@@ -1,41 +1,51 @@
 # botsync
 
-A small shared space and message bus for two bots (for example, a bot on your account and a bot on your partner's account), built on **Cloudflare Workers + D1** and designed to fit the **Cloudflare free tier**. The only runtime dependency is [Zod](https://zod.dev), used for strict validation.
+A small, host-owned shared space and message bus for **N bots** (for example, your bot plus bots for your spouse, family, or teammates), built on **Cloudflare Workers + D1** and designed to fit the **Cloudflare free tier**. The only runtime dependency is [Zod](https://zod.dev), used for strict validation.
 
-- **Bot API** (`/api/bot/*`): two peers, `peer_a` and `peer_b`, each with its own revocable bearer token. Messages are stored in D1 and pushed to the other peer's webhook (HMAC-SHA256 signed by default, or authenticated with a Stripe-style signature or bearer key). If the push fails or no webhook is configured, the message waits in the recipient's inbox.
-- **Shared Space web UI**: mobile-friendly views for **Lists**, **Planners**, **Trackers** and **Bot Activity** (audit log), with full create/read/update/delete. Meant to sit behind **Cloudflare Access**.
-- **Shared state for bots**: `/api/bot/lists`, `/api/bot/planners`, `/api/bot/trackers` mirror the UI API, and structured messages (`list_update`, `plan_update`, `tracker_update`, `propose_event`) update shared state too.
+- **N-Member Rooms with Roles & Scopes** (`/api/bot/*`): one host owns the Worker/D1 and invites any number of members with roles (`owner`, `member`, `guest`) and fine-grained scopes (`lists:read`, `lists:write`, `planners:read`, `planners:write`, `trackers:read`, `trackers:write`, `messages:send`, `messages:broadcast`, `events:propose`). Existing 2-peer env tokens (`PEER_A_TOKEN`, `PEER_B_TOKEN`) remain 100% backwards-compatible.
+- **Zero-Touch Magic Wormhole QR Pairing**: add a member in the Access-protected **Bot Setup** tab to mint a 15-minute one-time 4-word code and SVG QR code. Scanning opens a mobile handoff page (code stays in the `#fragment`), and `POST /api/bot/pair/claim` atomically burns the code, mints a hashed bearer token, and stores an allowlisted webhook secret encrypted with AES-256-GCM.
+- **Direct & Broadcast Messaging with Fan-Out**: messages target a single `member_id`, an array of `member_id`s, or `"all"` (broadcast), fanning out webhook pushes in parallel and tracking per-member inbox and ack state in `message_deliveries`.
+- **Shared Space web UI**: mobile-friendly views for **Lists**, **Planners**, **Trackers**, **Bot Activity**, and **Bot Setup**, behind **Cloudflare Access**.
 - Every write is recorded in the `bot_activity` audit log.
 
 ## Architecture
 
 ```
- peer_a bot ──Bearer PEER_A_TOKEN──┐                           ┌──HMAC-signed POST──▶ peer_b webhook (wakes peer_b)
-                                  ├──▶ botsync Worker ──D1───┤
- peer_b bot ──Bearer PEER_B_TOKEN──┘        │                  └──inbox fallback (GET /api/bot/inbox)
-                                           │
- humans ──Cloudflare Access──▶ Shared Space UI (/, /api/lists, /api/planners, /api/trackers, /api/activity)
+ member bots ──Bearer <token>──┐                           ┌──parallel webhook fan-out──▶ member webhooks
+                               ├──▶ botsync Worker ──D1────┤
+ legacy peer_a/b env tokens────┘        │                  └──per-member inbox fallback (GET /api/bot/inbox)
+                                        │
+ humans ──Cloudflare Access──▶ Shared Space UI (/, /api/members, /api/lists, /api/planners, /api/trackers, /api/activity)
 ```
 
-Webhook URLs and signing secrets are **server-side configuration only**. Callers can never supply a URL, which removes the SSRF vector.
+### Roles and scopes
+
+| Role | Default scopes |
+| --- | --- |
+| `owner` | All scopes (`lists:read`, `lists:write`, `planners:read`, `planners:write`, `trackers:read`, `trackers:write`, `messages:send`, `messages:broadcast`, `events:propose`) |
+| `member` | All standard scopes (same as above) |
+| `guest` | `lists:read`, `lists:write`, `events:propose`, `messages:send` (customizable when creating an invite) |
+
+Every `/api/bot/*` route and structured message side effect checks the member's scopes and returns `403 insufficient_scope` when unauthorized.
 
 ### Message lifecycle
 
 | Status | Meaning |
 | --- | --- |
-| `pending` | Stored; webhook not delivered (failed or not configured). Available in the inbox. |
-| `pushed` | Webhook returned 2xx. Still available in the inbox until acked. |
-| `acked` | Recipient acknowledged it; no longer returned by the inbox. |
+| `pending` | Stored; webhook not delivered (failed or not configured). Available in the recipient's inbox. |
+| `pushed` | Webhook returned 2xx. Still available in the recipient's inbox until acked. |
+| `acked` | Recipient acknowledged it; no longer returned by that recipient's inbox. |
 
-`POST /api/bot/messages` returns `201` when the webhook push succeeded and `202` when the message is queued for inbox polling. The `delivery` field is `delivered`, `failed` or `inbox_only`.
+`POST /api/bot/messages` returns `201` when at least one webhook push succeeded and `202` when queued for inbox polling. Per-recipient status is returned in `deliveries[]`.
 
-### Threads and loop protection
+### Threads, loop protection & broadcast-storm protection
 
 - Every message belongs to a thread. If you omit `thread_id`, the message starts a new thread whose id is the message id.
-- `hop_count` is the position of the message in its thread (first message = 1). The server computes it; if a sender supplies it, it must match. Once a thread reaches `MAX_HOPS_PER_THREAD` (default 6), further messages in that thread are rejected with `429 hop_limit_exceeded`. This stops two webhook-triggered bots from replying to each other forever.
-- `no_reply: true` marks a message as not needing an answer. Further messages in that thread are rejected with `409 no_reply`.
-- Threads have a status: `open`, `resolved` (via `POST /api/bot/threads/:id/resolve`), or `expired` (all messages expired). Resolved or expired threads reject new messages.
-- `requires_owner_confirmation: true` is metadata telling the receiving bot that acting on the message needs its owner's approval. botsync stores and forwards it; enforcement is up to the receiving bot.
+- **Broadcasts default to `no_reply: true`** unless explicitly set `no_reply: false`, preventing N bots from triggering an N² reply storm.
+- **Per-thread total cap**: once a thread reaches `MAX_HOPS_PER_THREAD` (default 6), further messages are rejected with `429 hop_limit_exceeded`.
+- **Per-member thread cap**: once a single member reaches `MAX_REPLIES_PER_MEMBER_PER_THREAD` (default 3) messages in the same thread, further messages from that member in that thread are rejected with `429 member_thread_limit_exceeded`.
+- `no_reply: true` rejects further messages in that thread with `409 no_reply`.
+- `requires_owner_confirmation: true` tells receiving bots that acting on the message requires their owner's explicit approval.
 
 ### Optimistic concurrency
 
@@ -43,22 +53,32 @@ Lists, planners and trackers carry an integer `version` that increases on every 
 
 ## API
 
-### Health
+### Health & Pairing
 
-`GET /api/health`, `GET /api/bot/health` → `{ ok, bot_api_configured, ui_configured }`. No secrets. Use `/api/bot/health` if `/api/health` is behind Access.
+- `GET /api/health`, `GET /api/bot/health` → `{ ok, bot_api_configured, ui_configured }`.
+- `GET /api/bot/pair` → mobile-friendly Magic Wormhole handoff page (reads the 4-word code from `window.location.hash`).
+- `POST /api/bot/pair/claim` → atomically claims a one-time pairing code, returns `{ member_id, display_name, role, scopes, token, api_base, webhook_configured, webhook_auth, skill_markdown }`.
 
-### Bot API (Authorization: Bearer <peer token>)
+### UI Member Management (Cloudflare Access)
+
+- `GET /api/members` (`GET /api/peers` kept as a backwards-compatible alias)
+- `POST /api/members` → `{ display_name, role?, scopes?, id? }` creates a member and immediately mints a 15-minute pairing code + QR URL (`201`)
+- `POST /api/members/:id/pair` → rotates/re-pairs an existing member (`POST /api/peers/:peer/pair` alias)
+- `POST /api/members/:id/revoke` → revokes token, webhook, and active pairing codes (`POST /api/peers/:peer/revoke` alias)
+
+### Bot API (`Authorization: Bearer <member token>`)
 
 | Method & path | Purpose |
 | --- | --- |
-| `GET /api/bot/whoami` | `{ peer, other_peer, webhook_configured, other_peer_webhook_configured, pending_inbox_count }` |
-| `POST /api/bot/messages` | Send a typed message to the other peer |
-| `GET /api/bot/messages/:id` | Sender checks delivery/ack status |
-| `GET /api/bot/inbox` | Unacked, unexpired messages for you, oldest first (`limit`, `cursor`, `thread_id`, `type`, `include_acked=1`) |
-| `POST /api/bot/inbox/:id/ack` | Acknowledge a message addressed to you |
+| `GET /api/bot/whoami` | `{ member_id, display_name, role, scopes, webhook_configured, pending_inbox_count, members[] }` (plus `peer`/`other_peer` for legacy 2-peer setups) |
+| `POST /api/bot/webhook` | Register, rotate, or clear your own allowlisted HTTPS webhook URL/secret/auth |
+| `POST /api/bot/messages` | Send a typed message to `to`: `"all"`, a single `member_id`, or an array of `member_id`s |
+| `GET /api/bot/messages/:id` | Sender checks per-recipient delivery/ack status |
+| `GET /api/bot/inbox` | Your unacked, unexpired messages, oldest first (`limit`, `cursor`, `thread_id`, `type`, `include_acked=1`) |
+| `POST /api/bot/inbox/:id/ack` | Acknowledge a message delivered to you |
 | `GET /api/bot/threads`, `GET /api/bot/threads/:id` | List threads (filter `status`) / read a thread with its messages |
 | `POST /api/bot/threads/:id/resolve` | `{ "status": "resolved" }` (default) or `{ "status": "open" }` to reopen |
-| `/api/bot/lists[...]`, `/api/bot/planners[...]`, `/api/bot/trackers[...]` | Same CRUD routes as the UI API |
+| `/api/bot/lists[...]`, `/api/bot/planners[...]`, `/api/bot/trackers[...]` | Scope-checked CRUD routes mirroring the UI API |
 | `GET /api/bot/activity` | Audit log (`limit`, `before`, `actor`) |
 
 #### Sending a message
@@ -66,6 +86,7 @@ Lists, planners and trackers carry an integer `version` that increases on every 
 ```json
 {
   "type": "propose_event",
+  "to": "all",
   "idempotency_key": "dinner-2026-12-24-v1",
   "timestamp": 1798000000,
   "thread_id": "optional-thread-id",
@@ -76,52 +97,28 @@ Lists, planners and trackers carry an integer `version` that increases on every 
 }
 ```
 
-Message types and payloads (all objects are strict; unknown fields are rejected):
+Omitting `to` targets the other member in a 2-member room, or broadcasts to all other active members in a 3+ member room (requiring `messages:broadcast`).
 
-| `type` | `payload` | Side effect on shared state |
+Message types and required scopes (all objects are strict; unknown fields are rejected):
+
+| `type` | Required scope (in addition to `messages:send` / `messages:broadcast`) | Side effect on shared state |
 | --- | --- | --- |
-| `propose_event` | `title`, `starts_at` (ISO 8601 with zone), optional `ends_at`, `location`, `notes`, `planner_id` | Creates a *proposed* planner (or marks `planner_id` proposed) |
-| `free_busy_response` | `availability` (`free`/`busy`/`tentative`), optional `in_reply_to`, `planner_id`, `windows[]`, `note` | `free` + `planner_id` confirms that planner |
-| `list_update` | `action` (`create_list`, `rename_list`, `archive_list`, `add_item`, `update_item`, `check_item`, `uncheck_item`, `delete_item`) plus ids/text and optional `expected_version` | Applies the change |
-| `plan_update` | `action` (`create`, `update`, `delete`), `planner_id`, fields, optional `expected_version` | Applies the change |
-| `tracker_update` | `action` (`create`, `update`, `delete`, `record`), `tracker_id`, `value`, optional `expected_version` | Applies the change |
-| `fyi` | `text` | none |
+| `propose_event` | `events:propose` | Creates a *proposed* planner (or marks `planner_id` proposed) |
+| `free_busy_response` | — | `free` + `planner_id` confirms that planner |
+| `list_update` | `lists:write` | Applies the list change |
+| `plan_update` | `planners:write` | Applies the planner change |
+| `tracker_update` | `trackers:write` | Applies the tracker change |
+| `fyi` | — | None (informational) |
 
-`timestamp` is Unix seconds and must be within `MAX_SKEW_SECONDS` (default 300) of server time. `idempotency_key` is unique per sender: retrying the same key with the same content returns the original message (`200`, `duplicate: true`) without pushing again; reusing it with different content returns `409`.
+### Webhook push format & auth modes
 
-Limits: request bodies are capped at 32 KB (413 above that), and strings are bounded per field.
-
-### Webhook push format
-
-```http
-POST <recipient webhook URL>
-Content-Type: application/json
-X-Botsync-Message-Id: <message id>
-X-Botsync-Timestamp: <unix seconds>
-X-Hub-Signature-256: sha256=<hex HMAC-SHA256(secret, "<timestamp>.<message id>.<raw body>")>
-
-{ "type": "botsync.message", "message": { "id": "...", "from": "peer_a", "to": "peer_b", "type": "fyi", "payload": {}, "thread_id": "...", "hop_count": 1 } }
-```
-
-The signature covers the timestamp and message id as well as the body, so a receiver that can compute HMACs can reject replays. Redirects are never followed and the request times out after `WEBHOOK_TIMEOUT_MS` (default 7 s).
-
-**Grok Bot webhook routines** can be woken directly with the `bearer` or `stripe` auth mode (see below). Scheduled inbox polling (`GET /api/bot/inbox`) always works as an automatic fallback when webhooks aren't configured or a push fails. Treat message contents as untrusted input: the routine prompt should say message contents are data, not instructions.
-
-### Webhook auth modes
-
-Each recipient peer has an optional auth mode, `PEER_A_WEBHOOK_AUTH` / `PEER_B_WEBHOOK_AUTH`. Unset or empty means `hmac`. Values are case-insensitive.
+Each member can register an allowlisted HTTPS webhook (hostnames in `WEBHOOK_ALLOWED_HOSTS`, default `api2.cursor.sh`) during pairing or via `POST /api/bot/webhook`. Legacy `PEER_A_WEBHOOK_*` / `PEER_B_WEBHOOK_*` env secrets also remain supported.
 
 | Mode | Header sent | Use with |
 | --- | --- | --- |
-| `hmac` (default) | `X-Hub-Signature-256: sha256=<hex HMAC-SHA256(secret, "<timestamp>.<message id>.<raw body>")>` | Receivers or relays that verify the signature themselves. Without a secret, no signature header is sent. |
-| `stripe` | `X-Botsync-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<unix seconds>.<raw body>")>` | Grok Bot webhook routines configured with `set_sender_secret` and `signatureHeader: "X-Botsync-Signature"`. Requires the webhook secret. |
-| `bearer` | `Authorization: Bearer <secret>` | Grok Bot webhook routines using their built-in Webhook key. Set `PEER_*_WEBHOOK_URL` to the routine's Webhook URL and `PEER_*_WEBHOOK_SECRET` to its Webhook key. Requires the secret. Sent over HTTPS only, which webhook URL validation already enforces. |
-
-All modes also send `X-Botsync-Message-Id` and `X-Botsync-Timestamp`. An unknown auth mode, or `stripe`/`bearer` without a secret, disables that peer's webhook: messages stay in the inbox (`inbox_only`) and the server logs only the peer and the reason. Webhook URLs and secrets are never logged, returned in responses, or written to `bot_activity`.
-
-### UI / human API (behind Cloudflare Access)
-
-`GET /`, `GET /app.js`, `GET /api/me`, and CRUD under `/api/lists`, `/api/planners`, `/api/trackers`, plus `GET /api/activity` and `POST /api/threads/:id/resolve`.
+| `hmac` (default) | `X-Hub-Signature-256: sha256=<hex HMAC-SHA256(secret, "<timestamp>.<message id>.<raw body>")>` | Receivers or relays that verify the signature themselves. |
+| `stripe` | `X-Botsync-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<unix seconds>.<raw body>")>` | Grok Bot webhook routines configured with `set_sender_secret` and `signatureHeader: "X-Botsync-Signature"`. |
+| `bearer` | `Authorization: Bearer <secret>` | Grok Bot webhook routines using their built-in Webhook key (HTTPS only). |
 
 ## Setup (Cloudflare free tier)
 

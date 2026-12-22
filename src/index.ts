@@ -1,13 +1,16 @@
-// botsync Worker entrypoint: shared-space UI (Cloudflare Access) + bot API (bearer tokens).
-import { authenticatePeer, authenticateUiUser, isBotApiConfigured } from "./auth";
+// botsync Worker entrypoint: shared-space UI (Cloudflare Access) + N-member bot API (bearer tokens).
+import { authenticateMember, authenticateUiUser, isBotApiConfigured } from "./auth";
 import {
   handleBotWebhookUpdate,
+  handleMemberCreate,
+  handleMemberPairCreate,
+  handleMemberRevoke,
+  handleMembersList,
   handlePairClaim,
-  handlePeerPairCreate,
-  handlePeerRevoke,
   handlePeersList,
   pairHtmlResponse,
   pairJsResponse,
+  parseMemberId,
   parsePeerId,
 } from "./pairing";
 import {
@@ -104,36 +107,36 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
   }
 
   if (!(await isBotApiConfigured(env))) return errorResponse(503, "not_configured", "bot API is not configured");
-  const peer = await authenticatePeer(request, env);
-  if (!peer) {
+  const member = await authenticateMember(request, env);
+  if (!member) {
     return errorResponse(401, "unauthorized", "missing or invalid bearer token", { "WWW-Authenticate": 'Bearer realm="botsync"' });
   }
 
   if (path === "/api/bot/whoami") {
     if (method !== "GET") return methodNotAllowed("GET");
-    return handleWhoami(env, peer);
+    return handleWhoami(env, member);
   }
   if (path === "/api/bot/webhook") {
     if (method !== "POST") return methodNotAllowed("POST");
-    return handleBotWebhookUpdate(request, env, peer);
+    return handleBotWebhookUpdate(request, env, member);
   }
   if (path === "/api/bot/messages") {
     if (method !== "POST") return methodNotAllowed("POST");
-    return handleSend(request, env, peer, settings(env));
+    return handleSend(request, env, member, settings(env));
   }
   let m = /^\/api\/bot\/messages\/([^/]+)$/.exec(path);
   if (m && m[1]) {
     if (method !== "GET") return methodNotAllowed("GET");
-    return handleSentStatus(env, peer, m[1]);
+    return handleSentStatus(env, member, m[1]);
   }
   if (path === "/api/bot/inbox") {
     if (method !== "GET") return methodNotAllowed("GET");
-    return handleInbox(url, env, peer);
+    return handleInbox(url, env, member);
   }
   m = /^\/api\/bot\/inbox\/([^/]+)\/ack$/.exec(path);
   if (m && m[1]) {
     if (method !== "POST") return methodNotAllowed("POST");
-    return handleAck(env, peer, m[1]);
+    return handleAck(env, member, m[1]);
   }
   if (path === "/api/bot/threads") {
     if (method !== "GET") return methodNotAllowed("GET");
@@ -147,10 +150,10 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
   m = /^\/api\/bot\/threads\/([^/]+)\/resolve$/.exec(path);
   if (m && m[1]) {
     if (method !== "POST") return methodNotAllowed("POST");
-    return handleThreadResolve(request, env, { id: peer, kind: "bot" }, decodeURIComponent(m[1]));
+    return handleThreadResolve(request, env, { id: member.id, kind: "bot" }, decodeURIComponent(m[1]));
   }
 
-  const space = await handleSpace(request, env, { id: peer, kind: "bot" }, "/api/bot", url);
+  const space = await handleSpace(request, env, { id: member.id, kind: "bot" }, "/api/bot", url, member.scopes);
   if (space) return space;
   return errorResponse(404, "not_found", "not found");
 }
@@ -176,6 +179,28 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
   }
   if (crossSiteWrite(request, url)) return errorResponse(403, "cross_site_blocked", "cross-site writes are not allowed");
 
+  // N-member management routes
+  if (path === "/api/members") {
+    if (method === "GET") return handleMembersList(env);
+    if (method === "POST") return handleMemberCreate(request, env, url, { id: auth.email, kind: "human" });
+    return methodNotAllowed("GET, POST");
+  }
+  let mm = /^\/api\/members\/([^/]+)\/pair$/.exec(path);
+  if (mm && mm[1]) {
+    if (method !== "POST") return methodNotAllowed("POST");
+    const mid = parseMemberId(decodeURIComponent(mm[1]));
+    if (!mid) return errorResponse(404, "not_found", "not found");
+    return handleMemberPairCreate(env, url, { id: auth.email, kind: "human" }, mid);
+  }
+  mm = /^\/api\/members\/([^/]+)\/revoke$/.exec(path);
+  if (mm && mm[1]) {
+    if (method !== "POST") return methodNotAllowed("POST");
+    const mid = parseMemberId(decodeURIComponent(mm[1]));
+    if (!mid) return errorResponse(404, "not_found", "not found");
+    return handleMemberRevoke(env, { id: auth.email, kind: "human" }, mid);
+  }
+
+  // Legacy 2-peer aliases
   if (path === "/api/peers") {
     if (method !== "GET") return methodNotAllowed("GET");
     return handlePeersList(env);
@@ -185,14 +210,14 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
     if (method !== "POST") return methodNotAllowed("POST");
     const p = parsePeerId(pm[1]);
     if (!p) return errorResponse(404, "not_found", "not found");
-    return handlePeerPairCreate(env, url, { id: auth.email, kind: "human" }, p);
+    return handleMemberPairCreate(env, url, { id: auth.email, kind: "human" }, p);
   }
   pm = /^\/api\/peers\/(peer_a|peer_b)\/revoke$/.exec(path);
   if (pm && pm[1]) {
     if (method !== "POST") return methodNotAllowed("POST");
     const p = parsePeerId(pm[1]);
     if (!p) return errorResponse(404, "not_found", "not found");
-    return handlePeerRevoke(env, { id: auth.email, kind: "human" }, p);
+    return handleMemberRevoke(env, { id: auth.email, kind: "human" }, p);
   }
 
   let m = /^\/api\/threads\/([^/]+)\/resolve$/.exec(path);

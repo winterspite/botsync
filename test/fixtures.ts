@@ -11,7 +11,7 @@ export const HOOK_SECRET_A = "webhook-signing-secret-a-000000";
 export const TEAM_DOMAIN = "testteam.cloudflareaccess.com";
 export const ACCESS_AUD = "test-aud-" + "0".repeat(16);
 export const ALLOWED_EMAIL = "allowed@example.com";
-export const OTHER_ALLOWED_EMAIL = "partner@example.com";
+export const OTHER_ALLOWED_EMAIL = "spouse@example.com";
 export const KID = "test-key-1";
 
 function b64url(bytes: Uint8Array | string): string {

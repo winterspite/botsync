@@ -145,7 +145,7 @@ describe("wormhole pairing end-to-end", () => {
     expect(claimed.skill_markdown).toContain("/api/bot/webhook");
 
     // 3. Verify D1 stores SHA-256 hash of token and encrypted webhook secret (never plaintext)
-    const credRow = await env.DB.prepare("SELECT token_hash, webhook_secret_enc FROM peer_credentials WHERE peer = 'peer_b'").first<{
+    const credRow = await env.DB.prepare("SELECT token_hash, webhook_secret_enc FROM members WHERE id = 'peer_b'").first<{
       token_hash: string;
       webhook_secret_enc: string;
     }>();
@@ -311,7 +311,7 @@ describe("wormhole pairing end-to-end", () => {
       envWith({ BOTSYNC_MASTER_KEY: TEST_MASTER_KEY_HEX }),
     );
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ peer: "peer_b", webhook_configured: true, webhook_auth: "stripe" });
+    expect(await ok.json()).toEqual({ member_id: "peer_b", peer: "peer_b", webhook_configured: true, webhook_auth: "stripe" });
 
     // Clear webhook -> 200
     const clr = await worker.fetch(
@@ -323,7 +323,7 @@ describe("wormhole pairing end-to-end", () => {
       envWith({ BOTSYNC_MASTER_KEY: TEST_MASTER_KEY_HEX }),
     );
     expect(clr.status).toBe(200);
-    expect(await clr.json()).toEqual({ peer: "peer_b", webhook_configured: false, webhook_auth: null });
+    expect(await clr.json()).toEqual({ member_id: "peer_b", peer: "peer_b", webhook_configured: false, webhook_auth: null });
   });
 });
 
@@ -353,7 +353,7 @@ describe("/api/bot/pair & /api/bot/pair.js (Access bypass, strict CSP)", () => {
     expect(js).toContain("Zero-Touch Pairing (Magic Wormhole)");
     expect(js).toContain("function renderQrSvg");
     expect(js).toContain("Pair (QR + Code)");
-    expect(js).toContain("/api/peers/");
+    expect(js).toContain("/api/members/");
     expect(js).not.toMatch(/innerHTML|insertAdjacentHTML|outerHTML|document\.write|eval\(/);
   });
 });

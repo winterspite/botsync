@@ -1,4 +1,5 @@
-// Outbound webhook push to the other peer's configured webhook URL (D1 paired or server-side env).
+// Outbound webhook push to a member's configured webhook URL (D1 paired or server-side env fallback).
+import { isLegacyPeer } from "./auth";
 import { decryptSecret } from "./crypto";
 import { validateSelfRegisteredWebhookUrl, validateWebhookUrl } from "./ssrf";
 import { hex } from "./util";
@@ -33,7 +34,7 @@ export async function hmacSha256Hex(secret: string, data: string): Promise<strin
   return hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(data))));
 }
 
-/** Returns the configured webhook for a recipient peer, or null when unset/invalid. */
+/** Returns the env-configured webhook for a legacy peer (peer_a or peer_b), or null when unset/invalid. */
 export function webhookFor(env: Env, peer: "peer_a" | "peer_b"): WebhookTarget | null {
   const url = peer === "peer_a" ? env.PEER_A_WEBHOOK_URL : env.PEER_B_WEBHOOK_URL;
   const secret = peer === "peer_a" ? env.PEER_A_WEBHOOK_SECRET : env.PEER_B_WEBHOOK_SECRET;
@@ -64,39 +65,39 @@ export function webhookFor(env: Env, peer: "peer_a" | "peer_b"): WebhookTarget |
 }
 
 /**
- * Resolves the webhook target for a recipient peer.
- * Prefers active D1 peer_credentials (decrypted with BOTSYNC_MASTER_KEY) when configured,
- * otherwise falls back to server-side env vars (PEER_*_WEBHOOK_URL / SECRET / AUTH).
+ * Resolves the webhook target for a recipient member.
+ * Prefers active D1 members row (decrypted with BOTSYNC_MASTER_KEY) when configured,
+ * otherwise falls back to server-side env vars (PEER_*_WEBHOOK_URL / SECRET / AUTH) for peer_a/peer_b.
  */
-export async function resolveWebhookFor(env: Env, peer: "peer_a" | "peer_b"): Promise<WebhookTarget | null> {
+export async function resolveWebhookFor(env: Env, memberId: string): Promise<WebhookTarget | null> {
   try {
     const row = await env.DB.prepare(
-      "SELECT webhook_url, webhook_secret_enc, webhook_auth FROM peer_credentials WHERE peer = ?1 AND revoked_at IS NULL",
+      "SELECT webhook_url, webhook_secret_enc, webhook_auth FROM members WHERE id = ?1 AND revoked_at IS NULL",
     )
-      .bind(peer)
+      .bind(memberId)
       .first<{ webhook_url: string | null; webhook_secret_enc: string | null; webhook_auth: string | null }>();
     if (row && row.webhook_url) {
       const v = validateSelfRegisteredWebhookUrl(row.webhook_url, env);
       if (!v.ok) {
-        console.error(JSON.stringify({ message: "paired webhook url rejected", peer, reason: v.reason }));
+        console.error(JSON.stringify({ message: "paired webhook url rejected", member_id: memberId, reason: v.reason }));
         return null;
       }
       const auth = parseWebhookAuth(row.webhook_auth ?? undefined);
       if (!auth) {
-        console.error(JSON.stringify({ message: "paired webhook auth mode invalid", peer }));
+        console.error(JSON.stringify({ message: "paired webhook auth mode invalid", member_id: memberId }));
         return null;
       }
       let secret: string | undefined;
       if (row.webhook_secret_enc) {
         const dec = await decryptSecret(env.BOTSYNC_MASTER_KEY, row.webhook_secret_enc);
         if (!dec) {
-          console.error(JSON.stringify({ message: "paired webhook secret decrypt failed", peer }));
+          console.error(JSON.stringify({ message: "paired webhook secret decrypt failed", member_id: memberId }));
           return null;
         }
         secret = dec;
       }
       if (auth !== "hmac" && !secret) {
-        console.error(JSON.stringify({ message: "paired webhook auth mode requires a secret", peer, auth }));
+        console.error(JSON.stringify({ message: "paired webhook auth mode requires a secret", member_id: memberId, auth }));
         return null;
       }
       const t: WebhookTarget = { url: v.url, auth };
@@ -104,9 +105,9 @@ export async function resolveWebhookFor(env: Env, peer: "peer_a" | "peer_b"): Pr
       return t;
     }
   } catch {
-    // Fall through to env webhook if peer_credentials is unavailable.
+    // Fall through to env webhook if members table is unavailable.
   }
-  return webhookFor(env, peer);
+  return isLegacyPeer(memberId) ? webhookFor(env, memberId) : null;
 }
 
 export async function buildWebhookHeaders(target: WebhookTarget, messageId: string, timestamp: string, body: string) {

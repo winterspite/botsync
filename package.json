@@ -1,7 +1,7 @@
 {
   "name": "botsync",
   "version": "0.1.0",
-  "description": "Shared space and message bus for two bots on Cloudflare Workers + D1, with HMAC-signed webhook push, inbox fallback, and an Access-protected web UI.",
+  "description": "Host-owned shared space and message bus for N bots (spouse, family, or teammates) on Cloudflare Workers + D1, with Magic Wormhole QR pairing, scoped roles, webhook fan-out, inbox fallback, and an Access-protected web UI.",
   "private": false,
   "type": "module",
   "license": "BSD-3-Clause",

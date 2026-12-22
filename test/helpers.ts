@@ -48,6 +48,8 @@ export async function resetDb(): Promise<void> {
     env.DB.prepare("DELETE FROM rate_limits"),
     env.DB.prepare("DELETE FROM pairing_codes"),
     env.DB.prepare("DELETE FROM peer_credentials"),
+    env.DB.prepare("DELETE FROM members"),
+    env.DB.prepare("DELETE FROM message_deliveries"),
   ]);
 }
 

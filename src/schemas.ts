@@ -1,5 +1,6 @@
 // Strict Zod schemas for every write. Unknown fields are rejected everywhere.
 import { z } from "zod";
+import { ALL_SCOPES, ROLES } from "./scopes";
 
 // Strings must not contain control characters other than tab/newline (checked separately where multiline is allowed).
 const noControl = /^[^\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]*$/;
@@ -10,6 +11,15 @@ export const longText = (max: number) => z.string().max(max).regex(noControl, "m
 
 export const idSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/, "must be a UUID");
 export const idempotencyKeySchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/, "must be 1-128 characters of [A-Za-z0-9._:-]");
+export const memberIdSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, "must be 1-64 lowercase alphanumeric, underscore, or hyphen characters");
+
+export const messageTargetSchema = z.union([
+  z.literal("all"),
+  memberIdSchema,
+  z.array(memberIdSchema).min(1).max(100),
+]);
 
 // ISO 8601 date-time with explicit zone, e.g. 2026-12-24T18:30:00-05:00 or ...Z
 const isoDateTime = z
@@ -24,6 +34,7 @@ const threadId = idempotencyKeySchema.optional();
 const expectedVersion = z.number().int().min(1).optional();
 
 const envelope = {
+  to: messageTargetSchema.optional(),
   idempotency_key: idempotencyKeySchema,
   timestamp,
   thread_id: threadId,
@@ -159,6 +170,17 @@ export const messageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("fyi"), ...envelope, payload: fyiPayload }).strict(),
 ]);
 export type MessageInput = z.infer<typeof messageSchema>;
+
+// ---- Member management (UI) -------------------------------------------------
+
+export const memberCreateBody = z
+  .object({
+    display_name: shortText(64),
+    role: z.enum(ROLES).default("member"),
+    scopes: z.array(z.enum(ALL_SCOPES)).max(ALL_SCOPES.length).optional(),
+    id: memberIdSchema.refine((s) => s !== "all", "id cannot be 'all'").optional(),
+  })
+  .strict();
 
 // ---- Shared-space CRUD bodies (used by both the UI and the bot API) ----------
 
