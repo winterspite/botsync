@@ -138,7 +138,7 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
     return handleThreadResolve(request, env, { id: member.id, kind: "bot" }, tid);
   }
 
-  const space = await handleSpace(request, env, { id: member.id, kind: "bot" }, "/api/bot", url, member.scopes);
+  const space = await handleSpace(request, env, { id: member.id, kind: "bot", name: member.display_name }, "/api/bot", url, member.scopes);
   if (space) return space;
   return errorResponse(404, "not_found", "not found");
 }

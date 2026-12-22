@@ -2,8 +2,9 @@
 import { iso } from "./util";
 
 export interface Actor {
-  id: string; // peer_a | peer_b | human email
+  id: string; // member id | human email
   kind: "bot" | "human" | "system";
+  name?: string; // optional display name (e.g. member.display_name for bots)
 }
 
 export class NotFoundError extends Error {}
@@ -110,10 +111,27 @@ interface ItemRow {
   text: string;
   checked: number;
   position: number;
+  category: string | null;
+  notes: string | null;
+  quantity: string | null;
+  assignee: string | null;
+  due_date: string | null;
+  url: string | null;
   created_by: string;
   updated_by: string;
   created_at: number;
   updated_at: number;
+}
+
+export interface ItemInput {
+  text?: string;
+  checked?: boolean;
+  category?: string | null;
+  notes?: string | null;
+  quantity?: string | null;
+  assignee?: string | null;
+  due_date?: string | null;
+  url?: string | null;
 }
 
 const listOut = (r: ListRow) => ({
@@ -126,28 +144,48 @@ const listOut = (r: ListRow) => ({
   created_at: iso(r.created_at),
   updated_at: iso(r.updated_at),
 });
-const itemOut = (r: ItemRow) => ({
+const itemOut = (r: ItemRow, commentCount = 0) => ({
   id: r.id,
   list_id: r.list_id,
   text: r.text,
   checked: r.checked === 1,
   position: r.position,
+  category: r.category ?? null,
+  notes: r.notes ?? null,
+  quantity: r.quantity ?? null,
+  assignee: r.assignee ?? null,
+  due_date: r.due_date ?? null,
+  url: r.url ?? null,
+  comment_count: commentCount,
   created_by: r.created_by,
   updated_by: r.updated_by,
   created_at: iso(r.created_at),
   updated_at: iso(r.updated_at),
 });
 
+async function commentCountsByType(db: D1Database, entityType: "list_item" | "planner"): Promise<Map<string, number>> {
+  const rows = await db
+    .prepare("SELECT entity_id, COUNT(*) AS cnt FROM item_comments WHERE entity_type = ?1 GROUP BY entity_id")
+    .bind(entityType)
+    .all<{ entity_id: string; cnt: number }>();
+  const map = new Map<string, number>();
+  for (const r of rows.results ?? []) map.set(r.entity_id, Number(r.cnt));
+  return map;
+}
+
 export async function getLists(db: D1Database, includeArchived: boolean) {
-  const lists = await db
-    .prepare("SELECT * FROM lists WHERE (?1 = 1 OR archived = 0) ORDER BY created_at ASC LIMIT 500")
-    .bind(includeArchived ? 1 : 0)
-    .all<ListRow>();
-  const items = await db.prepare("SELECT * FROM list_items ORDER BY position ASC, created_at ASC LIMIT 10000").all<ItemRow>();
+  const [lists, items, counts] = await Promise.all([
+    db
+      .prepare("SELECT * FROM lists WHERE (?1 = 1 OR archived = 0) ORDER BY created_at ASC LIMIT 500")
+      .bind(includeArchived ? 1 : 0)
+      .all<ListRow>(),
+    db.prepare("SELECT * FROM list_items ORDER BY position ASC, created_at ASC LIMIT 10000").all<ItemRow>(),
+    commentCountsByType(db, "list_item"),
+  ]);
   const byList = new Map<string, ReturnType<typeof itemOut>[]>();
   for (const it of items.results ?? []) {
     const arr = byList.get(it.list_id) ?? [];
-    arr.push(itemOut(it));
+    arr.push(itemOut(it, counts.get(it.id) ?? 0));
     byList.set(it.list_id, arr);
   }
   return (lists.results ?? []).map((l) => ({ ...listOut(l), items: byList.get(l.id) ?? [] }));
@@ -156,11 +194,18 @@ export async function getLists(db: D1Database, includeArchived: boolean) {
 export async function getList(db: D1Database, id: string) {
   const l = await db.prepare("SELECT * FROM lists WHERE id = ?1").bind(id).first<ListRow>();
   if (!l) throw new NotFoundError("list not found");
-  const items = await db
-    .prepare("SELECT * FROM list_items WHERE list_id = ?1 ORDER BY position ASC, created_at ASC LIMIT 5000")
-    .bind(id)
-    .all<ItemRow>();
-  return { ...listOut(l), items: (items.results ?? []).map(itemOut) };
+  const [items, counts] = await Promise.all([
+    db.prepare("SELECT * FROM list_items WHERE list_id = ?1 ORDER BY position ASC, created_at ASC LIMIT 5000").bind(id).all<ItemRow>(),
+    db
+      .prepare(
+        "SELECT c.entity_id, COUNT(*) AS cnt FROM item_comments c INNER JOIN list_items i ON i.id = c.entity_id WHERE c.entity_type = 'list_item' AND i.list_id = ?1 GROUP BY c.entity_id",
+      )
+      .bind(id)
+      .all<{ entity_id: string; cnt: number }>(),
+  ]);
+  const countMap = new Map<string, number>();
+  for (const r of counts.results ?? []) countMap.set(r.entity_id, Number(r.cnt));
+  return { ...listOut(l), items: (items.results ?? []).map((it) => itemOut(it, countMap.get(it.id) ?? 0)) };
 }
 
 async function requireList(db: D1Database, id: string): Promise<ListRow> {
@@ -219,25 +264,45 @@ export async function deleteList(db: D1Database, actor: Actor, id: string, expec
   const l = await requireList(db, id);
   checkVersion("list", id, l.version, expectedVersion);
   await db.batch([
+    db.prepare("DELETE FROM item_comments WHERE entity_type = 'list_item' AND entity_id IN (SELECT id FROM list_items WHERE list_id = ?1)").bind(id),
     db.prepare("DELETE FROM list_items WHERE list_id = ?1").bind(id),
     db.prepare("DELETE FROM lists WHERE id = ?1").bind(id),
   ]);
   await audit(db, actor, "list.delete", "list", id, 'Deleted list "' + l.name + '"');
 }
 
-export async function addItem(db: D1Database, actor: Actor, listId: string, text: string, expectedVersion?: number) {
+export async function addItem(
+  db: D1Database,
+  actor: Actor,
+  listId: string,
+  input: string | (ItemInput & { text: string }),
+  expectedVersion?: number,
+) {
   await requireList(db, listId);
+  const item = typeof input === "string" ? { text: input } : input;
   const id = crypto.randomUUID();
   const now = Date.now();
   await bumpList(db, listId, actor, now, expectedVersion);
   await db
     .prepare(
-      "INSERT INTO list_items (id, list_id, text, position, created_by, updated_by, created_at, updated_at) " +
-        "VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM list_items WHERE list_id = ?2), ?4, ?4, ?5, ?5)",
+      "INSERT INTO list_items (id, list_id, text, position, category, notes, quantity, assignee, due_date, url, created_by, updated_by, created_at, updated_at) " +
+        "VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM list_items WHERE list_id = ?2), ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?11)",
     )
-    .bind(id, listId, text, actor.id, now)
+    .bind(
+      id,
+      listId,
+      item.text,
+      item.category ?? null,
+      item.notes ?? null,
+      item.quantity ?? null,
+      item.assignee ?? null,
+      item.due_date ?? null,
+      item.url ?? null,
+      actor.id,
+      now,
+    )
     .run();
-  await audit(db, actor, "list.item.add", "list_item", id, 'Added "' + text + '"', { list_id: listId });
+  await audit(db, actor, "list.item.add", "list_item", id, 'Added "' + item.text + '"', { list_id: listId });
   return getList(db, listId);
 }
 
@@ -246,17 +311,40 @@ export async function patchItem(
   actor: Actor,
   listId: string,
   itemId: string,
-  patch: { text?: string; checked?: boolean },
+  patch: ItemInput,
   expectedVersion?: number,
 ) {
   const before = await requireItem(db, listId, itemId);
   const now = Date.now();
   await bumpList(db, listId, actor, now, expectedVersion);
+  const flag = (v: unknown) => (v === undefined ? 0 : 1);
   await db
     .prepare(
-      "UPDATE list_items SET text = COALESCE(?3, text), checked = COALESCE(?4, checked), updated_by = ?5, updated_at = ?6 WHERE id = ?1 AND list_id = ?2",
+      "UPDATE list_items SET " +
+        "text = CASE WHEN ?3 = 1 THEN ?4 ELSE text END, " +
+        "checked = CASE WHEN ?5 = 1 THEN ?6 ELSE checked END, " +
+        "category = CASE WHEN ?7 = 1 THEN ?8 ELSE category END, " +
+        "notes = CASE WHEN ?9 = 1 THEN ?10 ELSE notes END, " +
+        "quantity = CASE WHEN ?11 = 1 THEN ?12 ELSE quantity END, " +
+        "assignee = CASE WHEN ?13 = 1 THEN ?14 ELSE assignee END, " +
+        "due_date = CASE WHEN ?15 = 1 THEN ?16 ELSE due_date END, " +
+        "url = CASE WHEN ?17 = 1 THEN ?18 ELSE url END, " +
+        "updated_by = ?19, updated_at = ?20 WHERE id = ?1 AND list_id = ?2",
     )
-    .bind(itemId, listId, patch.text ?? null, patch.checked === undefined ? null : patch.checked ? 1 : 0, actor.id, now)
+    .bind(
+      itemId,
+      listId,
+      flag(patch.text), patch.text ?? null,
+      flag(patch.checked), patch.checked === undefined ? null : patch.checked ? 1 : 0,
+      flag(patch.category), patch.category ?? null,
+      flag(patch.notes), patch.notes ?? null,
+      flag(patch.quantity), patch.quantity ?? null,
+      flag(patch.assignee), patch.assignee ?? null,
+      flag(patch.due_date), patch.due_date ?? null,
+      flag(patch.url), patch.url ?? null,
+      actor.id,
+      now,
+    )
     .run();
   const action = patch.checked === undefined ? "list.item.update" : patch.checked ? "list.item.check" : "list.item.uncheck";
   await audit(db, actor, action, "list_item", itemId, 'Updated "' + (patch.text ?? before.text) + '"', { list_id: listId });
@@ -267,7 +355,10 @@ export async function deleteItem(db: D1Database, actor: Actor, listId: string, i
   const it = await requireItem(db, listId, itemId);
   const now = Date.now();
   await bumpList(db, listId, actor, now, expectedVersion);
-  await db.prepare("DELETE FROM list_items WHERE id = ?1 AND list_id = ?2").bind(itemId, listId).run();
+  await db.batch([
+    db.prepare("DELETE FROM item_comments WHERE entity_type = 'list_item' AND entity_id = ?1").bind(itemId),
+    db.prepare("DELETE FROM list_items WHERE id = ?1 AND list_id = ?2").bind(itemId, listId),
+  ]);
   await audit(db, actor, "list.item.delete", "list_item", itemId, 'Removed "' + it.text + '"', { list_id: listId });
   return getList(db, listId);
 }
@@ -290,8 +381,9 @@ interface PlannerRow {
   created_at: number;
   updated_at: number;
 }
-const plannerOut = (r: PlannerRow) => ({
+const plannerOut = (r: PlannerRow, commentCount = 0) => ({
   ...r,
+  comment_count: commentCount,
   created_at: iso(r.created_at),
   updated_at: iso(r.updated_at),
 });
@@ -306,16 +398,20 @@ export interface PlannerInput {
 }
 
 export async function getPlanners(db: D1Database) {
-  const rows = await db
-    .prepare("SELECT * FROM planners ORDER BY (starts_at IS NULL) ASC, starts_at ASC, created_at ASC LIMIT 1000")
-    .all<PlannerRow>();
-  return (rows.results ?? []).map(plannerOut);
+  const [rows, counts] = await Promise.all([
+    db.prepare("SELECT * FROM planners ORDER BY (starts_at IS NULL) ASC, starts_at ASC, created_at ASC LIMIT 1000").all<PlannerRow>(),
+    commentCountsByType(db, "planner"),
+  ]);
+  return (rows.results ?? []).map((r) => plannerOut(r, counts.get(r.id) ?? 0));
 }
 
 export async function getPlanner(db: D1Database, id: string) {
-  const r = await db.prepare("SELECT * FROM planners WHERE id = ?1").bind(id).first<PlannerRow>();
+  const [r, cnt] = await Promise.all([
+    db.prepare("SELECT * FROM planners WHERE id = ?1").bind(id).first<PlannerRow>(),
+    db.prepare("SELECT COUNT(*) AS cnt FROM item_comments WHERE entity_type = 'planner' AND entity_id = ?1").bind(id).first<{ cnt: number }>(),
+  ]);
   if (!r) throw new NotFoundError("planner not found");
-  return plannerOut(r);
+  return plannerOut(r, Number(cnt?.cnt ?? 0));
 }
 
 export async function createPlanner(db: D1Database, actor: Actor, input: PlannerInput & { title: string }) {
@@ -367,7 +463,10 @@ export async function patchPlanner(db: D1Database, actor: Actor, id: string, inp
 export async function deletePlanner(db: D1Database, actor: Actor, id: string, expectedVersion?: number) {
   const p = await getPlanner(db, id);
   checkVersion("planner", id, p.version, expectedVersion);
-  await db.prepare("DELETE FROM planners WHERE id = ?1").bind(id).run();
+  await db.batch([
+    db.prepare("DELETE FROM item_comments WHERE entity_type = 'planner' AND entity_id = ?1").bind(id),
+    db.prepare("DELETE FROM planners WHERE id = ?1").bind(id),
+  ]);
   await audit(db, actor, "planner.delete", "planner", id, 'Deleted plan "' + p.title + '"');
 }
 
@@ -508,4 +607,117 @@ export async function deleteEntry(db: D1Database, actor: Actor, trackerId: strin
   if (res.meta.changes === 0) throw new NotFoundError("entry not found");
   await audit(db, actor, "tracker.entry.delete", "tracker_entry", entryId, "Deleted tracker entry", { tracker_id: trackerId });
   return getTracker(db, trackerId);
+}
+
+// ---------------------------------------------------------------------------
+// Item & Planner Comments
+// ---------------------------------------------------------------------------
+
+export type CommentEntityType = "list_item" | "planner";
+
+interface CommentRow {
+  id: string;
+  entity_type: CommentEntityType;
+  entity_id: string;
+  author_type: string;
+  author_id: string;
+  author_name: string;
+  body: string;
+  created_at: number;
+}
+
+const commentOut = (r: CommentRow) => ({
+  id: r.id,
+  entity_type: r.entity_type,
+  entity_id: r.entity_id,
+  author_type: r.author_type,
+  author_id: r.author_id,
+  author_name: r.author_name,
+  body: r.body,
+  created_at: iso(r.created_at),
+});
+
+async function requireCommentTarget(db: D1Database, entityType: CommentEntityType, entityId: string, listId?: string): Promise<string> {
+  if (entityType === "list_item") {
+    if (!listId) throw new NotFoundError("list not found");
+    const it = await requireItem(db, listId, entityId);
+    return it.text;
+  }
+  const p = await db.prepare("SELECT title FROM planners WHERE id = ?1").bind(entityId).first<{ title: string }>();
+  if (!p) throw new NotFoundError("planner not found");
+  return p.title;
+}
+
+export async function listComments(db: D1Database, entityType: CommentEntityType, entityId: string, listId?: string) {
+  await requireCommentTarget(db, entityType, entityId, listId);
+  const rows = await db
+    .prepare("SELECT * FROM item_comments WHERE entity_type = ?1 AND entity_id = ?2 ORDER BY created_at ASC LIMIT 500")
+    .bind(entityType, entityId)
+    .all<CommentRow>();
+  return (rows.results ?? []).map(commentOut);
+}
+
+export async function addComment(
+  db: D1Database,
+  actor: Actor,
+  entityType: CommentEntityType,
+  entityId: string,
+  body: string,
+  listId?: string,
+) {
+  const label = await requireCommentTarget(db, entityType, entityId, listId);
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  const authorName = actor.name && actor.name.trim().length > 0 ? actor.name.trim() : actor.id;
+  await db
+    .prepare(
+      "INSERT INTO item_comments (id, entity_type, entity_id, author_type, author_id, author_name, body, created_at) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )
+    .bind(id, entityType, entityId, actor.kind, actor.id, authorName, body, now)
+    .run();
+  await audit(
+    db,
+    actor,
+    "comment.add",
+    entityType,
+    entityId,
+    'Commented on "' + label + '"',
+    listId ? { comment_id: id, list_id: listId } : { comment_id: id },
+  );
+  return commentOut({
+    id,
+    entity_type: entityType,
+    entity_id: entityId,
+    author_type: actor.kind,
+    author_id: actor.id,
+    author_name: authorName,
+    body,
+    created_at: now,
+  });
+}
+
+export async function deleteComment(
+  db: D1Database,
+  actor: Actor,
+  entityType: CommentEntityType,
+  entityId: string,
+  commentId: string,
+  listId?: string,
+) {
+  const label = await requireCommentTarget(db, entityType, entityId, listId);
+  const res = await db
+    .prepare("DELETE FROM item_comments WHERE id = ?1 AND entity_type = ?2 AND entity_id = ?3")
+    .bind(commentId, entityType, entityId)
+    .run();
+  if (res.meta.changes === 0) throw new NotFoundError("comment not found");
+  await audit(
+    db,
+    actor,
+    "comment.delete",
+    entityType,
+    entityId,
+    'Deleted comment on "' + label + '"',
+    listId ? { comment_id: commentId, list_id: listId } : { comment_id: commentId },
+  );
 }
