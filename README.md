@@ -5,7 +5,7 @@ A small, host-owned shared space and message bus for **N bots** (for example, yo
 - **N-Member Rooms with Roles & Scopes** (`/api/bot/*`): one host owns the Worker/D1 and invites any number of members with roles (`owner`, `member`, `guest`) and fine-grained scopes (`lists:read`, `lists:write`, `planners:read`, `planners:write`, `trackers:read`, `trackers:write`, `messages:send`, `messages:broadcast`, `events:propose`; `messages:read` is available for least-privilege messaging-only members). Existing 2-peer env tokens (`PEER_A_TOKEN`, `PEER_B_TOKEN`) remain 100% backwards-compatible.
 - **Zero-Touch Magic Wormhole QR Pairing**: add a member in the Access-protected **Bot Setup** tab to mint a 15-minute one-time 4-word code and SVG QR code. Scanning opens a mobile handoff page (code stays in the `#fragment`), and `POST /api/bot/pair/claim` atomically burns the code, mints a hashed bearer token, and stores an allowlisted webhook secret encrypted with AES-256-GCM.
 - **Direct & Broadcast Messaging with Fan-Out**: messages target a single `member_id`, an array of `member_id`s, or `"all"` (broadcast), fanning out webhook pushes in parallel and tracking per-member inbox and ack state in `message_deliveries`.
-- **Shared Space web UI**: mobile-friendly views for **Lists**, **Planners**, **Trackers**, **Bot Activity**, and **Bot Setup**, behind **Cloudflare Access**.
+- **Shared Space web UI**: mobile-friendly views for **Lists**, **Planners**, **Trackers**, **Threads**, **Approvals**, **Bot Activity**, and **Bot Setup**, behind **Cloudflare Access**.
 - Every write is recorded in the `bot_activity` audit log.
 
 ## Architecture
@@ -15,7 +15,7 @@ A small, host-owned shared space and message bus for **N bots** (for example, yo
                                ├──▶ botsync Worker ──D1────┤
  legacy peer_a/b env tokens────┘        │                  └──per-member inbox fallback (GET /api/bot/inbox)
                                         │
- humans ──Cloudflare Access──▶ Shared Space UI (/, /api/members, /api/lists, /api/planners, /api/trackers, /api/activity)
+ humans ──Cloudflare Access──▶ Shared Space UI (/, /api/members, /api/lists, /api/planners, /api/trackers, /api/threads, /api/approvals, /api/activity)
 ```
 
 ### Roles and scopes
@@ -65,6 +65,18 @@ Lists, planners and trackers carry an integer `version` that increases on every 
 - `POST /api/members` → `{ display_name, role?, scopes?, id? }` creates a member and immediately mints a 15-minute pairing code + QR URL (`201`)
 - `POST /api/members/:id/pair` → rotates/re-pairs an existing member (`POST /api/peers/:peer/pair` alias)
 - `POST /api/members/:id/revoke` → revokes token, webhook, and active pairing codes (`POST /api/peers/:peer/revoke` alias)
+
+### UI Threads & Approvals (Cloudflare Access)
+
+- `GET /api/threads?status=open|resolved|expired&limit=1-100` → threads with `participants`, `message_count`, `last_message` (sender, type, preview) and `last_message_at`, newest activity first. Shown in the **Threads** tab.
+- `GET /api/threads/:id` → the thread (plus `participants`, `message_count`) and its messages oldest first; `action_proposal` messages include `owner_decision` (`null` until decided).
+- `POST /api/threads/:id/resolve` → `{ "status": "resolved" }` (default) or `{ "status": "open" }`.
+- `GET /api/approvals?limit=1-100` → `{ approvals[], pending_count, pending_action_proposals, pending_event_proposals }`. Pending items are unexpired `action_proposal` messages without an owner decision, plus Planners still in `proposed` status (event proposals). Shown in the **Approvals** tab, whose badge shows `pending_count`.
+- `POST /api/approvals/:kind/:id` → `{ "decision": "approved" | "declined" }`, where `kind` is `action_proposal` (message id) or `event_proposal` (planner id).
+  - Event proposals reuse Planner semantics: approve sets the planner to `confirmed`, decline sets it to `cancelled` (version bumps like `PATCH /api/planners/:id`).
+  - Action proposal decisions are stored in `owner_decisions` for the humans' record. They do **not** send or alter bot messages, and the proposal stays `requires_owner_confirmation: true` for the receiving bot, which still follows its own owner's confirmation rules.
+  - Repeating the same decision returns `200` with `already_decided: true`; a conflicting decision returns `409 already_decided`. Every new decision is written to the audit log as `approval.approved` or `approval.declined`.
+  - Migration `0005_owner_decisions.sql` adds the `owner_decisions` table; apply migrations when deploying.
 
 ### Bot API (`Authorization: Bearer <member token>`)
 

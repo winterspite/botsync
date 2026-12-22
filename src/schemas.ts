@@ -285,6 +285,8 @@ export const trackerPatchBody = z
   .strict()
   .refine((v) => Object.keys(v).some((k) => k !== "expected_version"), "nothing to update");
 export const entryCreateBody = z.object({ value: z.number().finite(), note: shortText(500).optional(), expected_version: expectedVersion }).strict();
+export const approvalDecisionBody = z.object({ decision: z.enum(["approved", "declined"]) }).strict();
+
 export const threadResolveBody = z.object({ status: z.enum(["resolved", "open"]).default("resolved") }).strict();
 
 /** Turns Zod issues into a compact, safe list (no input values echoed). */
