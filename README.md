@@ -78,6 +78,14 @@ Lists, planners and trackers carry an integer `version` that increases on every 
   - Repeating the same decision returns `200` with `already_decided: true`; a conflicting decision returns `409 already_decided`. Every new decision is written to the audit log as `approval.approved` or `approval.declined`.
   - Migration `0005_owner_decisions.sql` adds the `owner_decisions` table; apply migrations when deploying.
 
+### Richer List Items & Item/Planner Comments
+
+- List items (`POST/PATCH /api/lists/:id/items`, `/api/bot/lists/:id/items`, and `list_update` messages) accept optional metadata: `category`, `notes`, `quantity`, `assignee`, `due_date` (`YYYY-MM-DD`), and `url` (`http://` or `https://` only). All fields are optional/nullable for backwards compatibility.
+- Lists show dynamic category filter pills (`All` + per-category chips) in the web UI.
+- Comments on list items (`GET/POST/DELETE .../lists/:id/items/:item_id/comments`) and planners (`GET/POST/DELETE .../planners/:id/comments`) are scope-checked (`lists:read`/`lists:write` and `planners:read`/`planners:write`), audit-logged, and cascade-deleted with their parent.
+- Migration `0006_richer_lists_and_comments.sql` adds the new `list_items` columns and `item_comments` table; apply migrations when deploying.
+
+
 ### Bot API (`Authorization: Bearer <member token>`)
 
 | Method & path | Purpose |

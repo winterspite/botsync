@@ -30,6 +30,42 @@ const isoDateTime = z
   .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/, "must be ISO 8601 with a timezone")
   .refine((s) => !Number.isNaN(Date.parse(s)), "must be a valid date-time");
 
+// ISO 8601 calendar date YYYY-MM-DD (validated against real calendar dates).
+const isoDate = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "must be YYYY-MM-DD")
+  .refine((s) => {
+    const [y, m, d] = s.split("-").map(Number);
+    if (y === undefined || m === undefined || d === undefined) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }, "must be a valid calendar date");
+
+// Strict http:// or https:// URL (rejects javascript:, data:, file:, etc.).
+export const safeHttpUrl = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2048)
+  .regex(singleLine, "must be a single line without control characters")
+  .refine((s) => {
+    try {
+      const u = new URL(s);
+      return (u.protocol === "http:" || u.protocol === "https:") && u.hostname.length > 0;
+    } catch {
+      return false;
+    }
+  }, "must be a valid http:// or https:// URL");
+
+const itemMetaFields = {
+  category: shortText(60).nullable().optional(),
+  notes: longText(2000).nullable().optional(),
+  quantity: z.union([shortText(40), z.number().finite().transform(String)]).nullable().optional(),
+  assignee: shortText(80).nullable().optional(),
+  due_date: isoDate.nullable().optional(),
+  url: safeHttpUrl.nullable().optional(),
+};
+
 const timestamp = z.number().int().positive().max(1e11);
 const ttl = z.number().int().min(60).max(31_536_000).optional();
 const threadId = idempotencyKeySchema.optional();
@@ -79,6 +115,7 @@ export const listUpdatePayload = z
     item_id: idSchema.optional(),
     name: shortText(120).optional(),
     text: shortText(500).optional(),
+    ...itemMetaFields,
     expected_version: expectedVersion,
   })
   .strict()
@@ -104,7 +141,17 @@ export const listUpdatePayload = z
       case "update_item":
         need("list_id");
         need("item_id");
-        need("text");
+        if (
+          v.text === undefined &&
+          v.category === undefined &&
+          v.notes === undefined &&
+          v.quantity === undefined &&
+          v.assignee === undefined &&
+          v.due_date === undefined &&
+          v.url === undefined
+        ) {
+          ctx.addIssue({ code: "custom", message: "at least one item field is required for update_item", path: ["text"] });
+        }
         break;
       default:
         need("list_id");
@@ -249,9 +296,16 @@ export const memberCreateBody = z
 export const listCreateBody = z.object({ name: shortText(120) }).strict();
 export const listPatchBody = z.object({ name: shortText(120).optional(), archived: z.boolean().optional(), expected_version: expectedVersion }).strict()
   .refine((v) => v.name !== undefined || v.archived !== undefined, "nothing to update");
-export const itemCreateBody = z.object({ text: shortText(500), expected_version: expectedVersion }).strict();
-export const itemPatchBody = z.object({ text: shortText(500).optional(), checked: z.boolean().optional(), expected_version: expectedVersion }).strict()
-  .refine((v) => v.text !== undefined || v.checked !== undefined, "nothing to update");
+export const itemCreateBody = z
+  .object({ text: shortText(500), ...itemMetaFields, expected_version: expectedVersion })
+  .strict();
+export const itemPatchBody = z
+  .object({ text: shortText(500).optional(), checked: z.boolean().optional(), ...itemMetaFields, expected_version: expectedVersion })
+  .strict()
+  .refine((v) => Object.keys(v).some((k) => k !== "expected_version"), "nothing to update");
+export const commentCreateBody = z
+  .object({ body: longText(2000).refine((s) => s.trim().length > 0, "must not be empty") })
+  .strict();
 
 const plannerFields = {
   title: shortText(200),

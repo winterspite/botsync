@@ -6,6 +6,7 @@ import * as store from "./store";
 import type { Actor } from "./store";
 import { errorResponse, json, methodNotAllowed, parseLimit, readBodyLimited, UUID_RE } from "./util";
 import {
+  commentCreateBody,
   entryCreateBody,
   formatIssues,
   itemCreateBody,
@@ -164,7 +165,8 @@ export async function handleSpace(
         if (denied) return denied;
         const b = await readJsonBody(request, itemCreateBody);
         if (!b.ok) return b.response;
-        return json(201, { list: await store.addItem(db, actor, listId, b.value.text, b.value.expected_version) });
+        const { expected_version, ...item } = b.value;
+        return json(201, { list: await store.addItem(db, actor, listId, item, expected_version) });
       }
       if (seg.length === 4 && isId(seg[3])) {
         const itemId = seg[3];
@@ -184,6 +186,31 @@ export async function handleSpace(
           return json(200, { list: await store.deleteItem(db, actor, listId, itemId, ev.value) });
         }
         return methodNotAllowed("PATCH, DELETE");
+      }
+      if (seg.length >= 5 && isId(seg[3]) && seg[4] === "comments") {
+        const itemId = seg[3];
+        if (seg.length === 5) {
+          if (method === "GET") {
+            const denied = requireScope(scopes, "lists:read");
+            if (denied) return denied;
+            return json(200, { comments: await store.listComments(db, "list_item", itemId, listId) });
+          }
+          if (method === "POST") {
+            const denied = requireScope(scopes, "lists:write");
+            if (denied) return denied;
+            const b = await readJsonBody(request, commentCreateBody);
+            if (!b.ok) return b.response;
+            return json(201, { comment: await store.addComment(db, actor, "list_item", itemId, b.value.body, listId) });
+          }
+          return methodNotAllowed("GET, POST");
+        }
+        if (seg.length === 6 && isId(seg[5])) {
+          if (method !== "DELETE") return methodNotAllowed("DELETE");
+          const denied = requireScope(scopes, "lists:write");
+          if (denied) return denied;
+          await store.deleteComment(db, actor, "list_item", itemId, seg[5], listId);
+          return json(200, { deleted: true, id: seg[5] });
+        }
       }
     }
     return errorResponse(404, "not_found", "not found");
@@ -230,6 +257,31 @@ export async function handleSpace(
         return json(200, { deleted: true, id });
       }
       return methodNotAllowed("GET, PATCH, DELETE");
+    }
+    if (seg.length >= 3 && isId(seg[1]) && seg[2] === "comments") {
+      const id = seg[1];
+      if (seg.length === 3) {
+        if (method === "GET") {
+          const denied = requireScope(scopes, "planners:read");
+          if (denied) return denied;
+          return json(200, { comments: await store.listComments(db, "planner", id) });
+        }
+        if (method === "POST") {
+          const denied = requireScope(scopes, "planners:write");
+          if (denied) return denied;
+          const b = await readJsonBody(request, commentCreateBody);
+          if (!b.ok) return b.response;
+          return json(201, { comment: await store.addComment(db, actor, "planner", id, b.value.body) });
+        }
+        return methodNotAllowed("GET, POST");
+      }
+      if (seg.length === 4 && isId(seg[3])) {
+        if (method !== "DELETE") return methodNotAllowed("DELETE");
+        const denied = requireScope(scopes, "planners:write");
+        if (denied) return denied;
+        await store.deleteComment(db, actor, "planner", id, seg[3]);
+        return json(200, { deleted: true, id: seg[3] });
+      }
     }
     return errorResponse(404, "not_found", "not found");
   }

@@ -23,10 +23,39 @@ export async function applyMessage(db: D1Database, actor: Actor, msg: MessageInp
         await store.patchList(db, actor, p.list_id as string, { archived: true }, p.expected_version);
         return { entity_type: "list", entity_id: p.list_id ?? null };
       case "add_item":
-        await store.addItem(db, actor, p.list_id as string, p.text as string, p.expected_version);
+        await store.addItem(
+          db,
+          actor,
+          p.list_id as string,
+          {
+            text: p.text as string,
+            category: p.category,
+            notes: p.notes,
+            quantity: p.quantity,
+            assignee: p.assignee,
+            due_date: p.due_date,
+            url: p.url,
+          },
+          p.expected_version,
+        );
         return { entity_type: "list", entity_id: p.list_id ?? null };
       case "update_item":
-        await store.patchItem(db, actor, p.list_id as string, p.item_id as string, { text: p.text as string }, p.expected_version);
+        await store.patchItem(
+          db,
+          actor,
+          p.list_id as string,
+          p.item_id as string,
+          {
+            text: p.text,
+            category: p.category,
+            notes: p.notes,
+            quantity: p.quantity,
+            assignee: p.assignee,
+            due_date: p.due_date,
+            url: p.url,
+          },
+          p.expected_version,
+        );
         return { entity_type: "list_item", entity_id: p.item_id ?? null };
       case "check_item":
       case "uncheck_item":
