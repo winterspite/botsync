@@ -380,6 +380,84 @@ export const approvalDecisionBody = z.object({ decision: z.enum(["approved", "de
 
 export const threadResolveBody = z.object({ status: z.enum(["resolved", "open"]).default("resolved") }).strict();
 
+// ---- Phase 4: Sharing rules, polls, and read-only snapshots -----------------
+
+export const calendarVisibilitySchema = z.enum(["none", "free_busy", "full"]);
+
+export const sharingRulePutBody = z
+  .object({
+    calendar_visibility: calendarVisibilitySchema,
+    require_confirm_before_share: z.boolean().default(true),
+    allowed_topics: z.array(shortText(60)).max(30).nullable().optional(),
+    notes: longText(1000).nullable().optional(),
+  })
+  .strict();
+
+export const pollKindSchema = z.enum(["date", "option"]);
+
+export const pollOptionInput = z
+  .object({
+    label: shortText(200),
+    starts_at: isoDateTime.nullable().optional(),
+    ends_at: isoDateTime.nullable().optional(),
+  })
+  .strict()
+  .refine(
+    (v) => !(v.ends_at && !v.starts_at),
+    "ends_at requires starts_at",
+  )
+  .refine(
+    (v) => !(v.starts_at && v.ends_at && Date.parse(v.ends_at) < Date.parse(v.starts_at)),
+    "ends_at must not be before starts_at",
+  );
+
+export const pollCreateBody = z
+  .object({
+    space_id: spaceIdSchema.optional(),
+    title: shortText(200),
+    description: longText(2000).nullable().optional(),
+    kind: pollKindSchema,
+    multi_select: z.boolean().default(false),
+    options: z.array(pollOptionInput).min(2).max(20),
+  })
+  .strict();
+
+export const pollVoteBody = z
+  .object({
+    option_id: idSchema,
+    remove: z.boolean().default(false),
+  })
+  .strict();
+
+export const pollCloseBody = z
+  .object({
+    winning_option_id: idSchema.nullable().optional(),
+  })
+  .strict();
+
+export const pollConvertBody = z
+  .object({
+    option_id: idSchema.optional(),
+    title: shortText(200).optional(),
+    location: shortText(200).optional(),
+    notes: longText(4000).optional(),
+  })
+  .strict();
+
+export const snapshotCreateBody = z
+  .object({
+    label: shortText(120),
+    include_lists: z.boolean().default(true),
+    include_planners: z.boolean().default(true),
+    include_trackers: z.boolean().default(false),
+    expires_in_days: z.number().int().min(1).max(365).nullable().optional(),
+  })
+  .strict()
+  .refine(
+    (v) => v.include_lists || v.include_planners || v.include_trackers,
+    "at least one content type (lists, planners, or trackers) must be included",
+  );
+
 /** Turns Zod issues into a compact, safe list (no input values echoed). */
 export function formatIssues(err: z.ZodError): { path: string; message: string }[] {
   return err.issues.slice(0, 10).map((i) => ({ path: i.path.map(String).join(".").slice(0, 80), message: i.message.slice(0, 160) }));
