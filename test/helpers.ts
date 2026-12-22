@@ -52,6 +52,11 @@ export async function resetDb(): Promise<void> {
     env.DB.prepare("DELETE FROM peer_credentials"),
     env.DB.prepare("DELETE FROM members"),
     env.DB.prepare("DELETE FROM message_deliveries"),
+    env.DB.prepare("DELETE FROM space_members"),
+    env.DB.prepare("DELETE FROM spaces WHERE id != 'household'"),
+    env.DB.prepare(
+      "INSERT OR IGNORE INTO spaces (id, name, description, icon, is_default, created_at, updated_at) VALUES ('household', 'Household', 'Default shared space', '🏠', 1, 1, 1)",
+    ),
   ]);
 }
 

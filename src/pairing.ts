@@ -5,6 +5,7 @@ import { buildSkillMarkdown } from "./docs";
 import { encryptSecret, generatePeerToken, generateWormholeCode, normalizeWormholeCode } from "./crypto";
 import { formatIssues, memberCreateBody, memberIdSchema } from "./schemas";
 import { isValidRole, normalizeScopes, parseScopesJson, ROLE_DEFAULT_SCOPES, type Role, type Scope } from "./scopes";
+import { DEFAULT_SPACE_ID, spaceExists } from "./spaces";
 import { readJsonBody } from "./space";
 import { validateSelfRegisteredWebhookUrl } from "./ssrf";
 import { audit, type Actor } from "./store";
@@ -316,8 +317,16 @@ export async function handleMemberCreate(
 ): Promise<Response> {
   const parsed = await readJsonBody(request, memberCreateBody);
   if (!parsed.ok) return parsed.response;
-  const { display_name, role, scopes: rawScopes, id: requestedId } = parsed.value;
+  const { display_name, role, scopes: rawScopes, id: requestedId, spaces: requestedSpaces } = parsed.value;
   const scopes = rawScopes !== undefined ? normalizeScopes(rawScopes) : [...ROLE_DEFAULT_SCOPES[role]];
+
+  if (requestedSpaces) {
+    for (const s of requestedSpaces) {
+      if (!(await spaceExists(env.DB, s.space_id))) {
+        return errorResponse(404, "not_found", "space not found: " + s.space_id);
+      }
+    }
+  }
 
   const memberId = await allocateMemberId(env.DB, requestedId, display_name);
   if (!memberId) {
@@ -325,11 +334,23 @@ export async function handleMemberCreate(
   }
 
   const now = Date.now();
-  await env.DB.prepare(
-    "INSERT INTO members (id, display_name, role, scopes_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-  )
-    .bind(memberId, display_name, role, JSON.stringify(scopes), now)
-    .run();
+  const initialSpaces =
+    requestedSpaces !== undefined
+      ? requestedSpaces
+      : (await spaceExists(env.DB, DEFAULT_SPACE_ID))
+        ? [{ space_id: DEFAULT_SPACE_ID, role: "edit" as const }]
+        : [];
+  const batch: D1PreparedStatement[] = [
+    env.DB.prepare(
+      "INSERT INTO members (id, display_name, role, scopes_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+    ).bind(memberId, display_name, role, JSON.stringify(scopes), now),
+    ...initialSpaces.map((s) =>
+      env.DB.prepare(
+        "INSERT OR REPLACE INTO space_members (space_id, member_id, role, added_at) VALUES (?1, ?2, ?3, ?4)",
+      ).bind(s.space_id, memberId, s.role, now),
+    ),
+  ];
+  await env.DB.batch(batch);
 
   await audit(
     env.DB,
@@ -556,6 +577,14 @@ export async function handlePairClaim(request: Request, env: Env, url: URL): Pro
       codeRow.created_by,
     )
     .run();
+
+  if (!prevRow && (await spaceExists(env.DB, DEFAULT_SPACE_ID))) {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO space_members (space_id, member_id, role, added_at) VALUES (?1, ?2, 'edit', ?3)",
+    )
+      .bind(DEFAULT_SPACE_ID, codeRow.member_id, now)
+      .run();
+  }
 
   await audit(
     env.DB,

@@ -17,6 +17,12 @@ export const memberIdSchema = z
   .string()
   .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, "must be 1-64 lowercase alphanumeric, underscore, or hyphen characters");
 
+export const spaceIdSchema = z
+  .string()
+  .regex(/^[a-z0-9][a-z0-9_-]{0,63}$/, "must be 1-64 lowercase alphanumeric, underscore, or hyphen characters");
+
+export const spaceRoleSchema = z.enum(["view", "use", "edit"]);
+
 export const messageTargetSchema = z.union([
   z.literal("all"),
   memberIdSchema,
@@ -92,6 +98,7 @@ export const proposeEventPayload = z
     location: shortText(200).optional(),
     notes: longText(4000).optional(),
     planner_id: idSchema.optional(),
+    space_id: spaceIdSchema.optional(),
   })
   .strict();
 
@@ -113,6 +120,7 @@ export const listUpdatePayload = z
     action: z.enum(["create_list", "rename_list", "archive_list", "add_item", "update_item", "check_item", "uncheck_item", "delete_item"]),
     list_id: idSchema.optional(),
     item_id: idSchema.optional(),
+    space_id: spaceIdSchema.optional(),
     name: shortText(120).optional(),
     text: shortText(500).optional(),
     ...itemMetaFields,
@@ -163,6 +171,7 @@ export const planUpdatePayload = z
   .object({
     action: z.enum(["create", "update", "delete"]),
     planner_id: idSchema.optional(),
+    space_id: spaceIdSchema.optional(),
     title: shortText(200).optional(),
     notes: longText(4000).optional(),
     starts_at: isoDateTime.optional(),
@@ -185,6 +194,7 @@ export const trackerUpdatePayload = z
   .object({
     action: z.enum(["create", "update", "delete", "record"]),
     tracker_id: idSchema.optional(),
+    space_id: spaceIdSchema.optional(),
     name: shortText(120).optional(),
     unit: shortText(32).optional(),
     target: z.number().finite().optional(),
@@ -288,12 +298,39 @@ export const memberCreateBody = z
     role: z.enum(ROLES).default("member"),
     scopes: z.array(z.enum(ALL_SCOPES)).max(ALL_SCOPES.length).optional(),
     id: memberIdSchema.refine((s) => s !== "all", "id cannot be 'all'").optional(),
+    spaces: z.array(z.object({ space_id: spaceIdSchema, role: spaceRoleSchema }).strict()).max(100).optional(),
+  })
+  .strict();
+
+// ---- Spaces management (UI) -------------------------------------------------
+
+export const spaceCreateBody = z
+  .object({
+    name: shortText(80),
+    id: spaceIdSchema.refine((s) => s !== "all", "id cannot be 'all'").optional(),
+    description: longText(500).nullable().optional(),
+    icon: shortText(16).nullable().optional(),
+  })
+  .strict();
+
+export const spacePatchBody = z
+  .object({
+    name: shortText(80).optional(),
+    description: longText(500).nullable().optional(),
+    icon: shortText(16).nullable().optional(),
+  })
+  .strict()
+  .refine((v) => v.name !== undefined || v.description !== undefined || v.icon !== undefined, "nothing to update");
+
+export const spaceMemberPutBody = z
+  .object({
+    role: spaceRoleSchema,
   })
   .strict();
 
 // ---- Shared-space CRUD bodies (used by both the UI and the bot API) ----------
 
-export const listCreateBody = z.object({ name: shortText(120) }).strict();
+export const listCreateBody = z.object({ name: shortText(120), space_id: spaceIdSchema.optional() }).strict();
 export const listPatchBody = z.object({ name: shortText(120).optional(), archived: z.boolean().optional(), expected_version: expectedVersion }).strict()
   .refine((v) => v.name !== undefined || v.archived !== undefined, "nothing to update");
 export const itemCreateBody = z
@@ -316,7 +353,7 @@ const plannerFields = {
   status: z.enum(["proposed", "confirmed", "cancelled"]),
 };
 export const plannerCreateBody = z
-  .object({ ...plannerFields, notes: plannerFields.notes.optional(), starts_at: plannerFields.starts_at.optional(), ends_at: plannerFields.ends_at.optional(), location: plannerFields.location.optional(), status: plannerFields.status.optional() })
+  .object({ ...plannerFields, space_id: spaceIdSchema.optional(), notes: plannerFields.notes.optional(), starts_at: plannerFields.starts_at.optional(), ends_at: plannerFields.ends_at.optional(), location: plannerFields.location.optional(), status: plannerFields.status.optional() })
   .strict();
 export const plannerPatchBody = z
   .object({
@@ -332,7 +369,7 @@ export const plannerPatchBody = z
   .refine((v) => Object.keys(v).some((k) => k !== "expected_version"), "nothing to update");
 
 export const trackerCreateBody = z
-  .object({ name: shortText(120), unit: shortText(32).optional(), target: z.number().finite().optional() })
+  .object({ name: shortText(120), space_id: spaceIdSchema.optional(), unit: shortText(32).optional(), target: z.number().finite().optional() })
   .strict();
 export const trackerPatchBody = z
   .object({ name: shortText(120).optional(), unit: shortText(32).nullable().optional(), target: z.number().finite().nullable().optional(), expected_version: expectedVersion })
