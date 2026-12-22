@@ -1,0 +1,27 @@
+{
+  "name": "botsync",
+  "version": "0.1.0",
+  "description": "Host-owned shared space and message bus for N bots (spouse, family, or teammates) on Cloudflare Workers + D1, with Magic Wormhole QR pairing, scoped roles, webhook fan-out, inbox fallback, and an Access-protected web UI.",
+  "private": false,
+  "type": "module",
+  "license": "BSD-3-Clause",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test",
+    "check": "tsc --noEmit && npm run lint && vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.2"
+  }
+}

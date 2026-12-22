@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Typecheck, Lint, Test & Security Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Test
+        run: npm test
+
+      - name: Dependency audit
+        run: npm audit --audit-level=moderate
+
+      - name: Secret, PII & config hygiene check
+        run: |
+          set -euo pipefail
+          # Reject deployment-specific or secret files in git
+          for forbidden in wrangler.toml wrangler.deploy.toml .dev.vars secrets.json; do
+            if git ls-files --error-unmatch "$forbidden" >/dev/null 2>&1; then
+              echo "ERROR: $forbidden must never be committed to git" >&2
+              exit 1
+            fi
+          done
+          # Reject private keys, Cloudflare API tokens, or hardcoded 64-char hex env tokens
+          if git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' -- ':!.github/workflows/ci.yml'; then
+            echo "ERROR: private key material detected in repository" >&2
+            exit 1
+          fi
+          if git grep -nE '(PEER_[AB]_TOKEN|BOTSYNC_MASTER_KEY|CLOUDFLARE_API_TOKEN)[[:space:]]*=[[:space:]]*["'"'"']?[0-9a-fA-F]{32,}' -- ':!test/' ':!.github/workflows/ci.yml'; then
+            echo "ERROR: possible secret token detected outside test fixtures" >&2
+            exit 1
+          fi
+          if git grep -nE 'api2\.cursor\.sh/automations/webhook/[0-9a-f-]{20,}' -- ':!test/' ':!.github/workflows/ci.yml'; then
+            echo "ERROR: possible real webhook URL detected outside test fixtures" >&2
+            exit 1
+          fi
+          # Verify zero dangerous DOM sinks in src/
+          if git grep -nE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|new Function\(|\beval\(' -- src/; then
+            echo "ERROR: unsafe DOM or dynamic eval sink detected in src/" >&2
+            exit 1
+          fi
+          echo "Hygiene checks passed."

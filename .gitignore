@@ -1,0 +1,28 @@
+# Dependencies and build output
+node_modules/
+dist/
+coverage/
+
+# Wrangler state
+.wrangler/
+
+# Local / deployment configs that may contain real D1 database IDs or account IDs
+wrangler.local.*
+wrangler.deploy.*
+*.deploy.jsonc
+*.deploy.toml
+
+# Local secrets
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+*.secret.json
+bots-config*.json
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+!.dev.vars.example
+!.env.example
