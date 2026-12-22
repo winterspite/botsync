@@ -11,3 +11,6 @@ PEER_B_TOKEN="replace-with-a-different-random-token-32-chars"
 # PEER_B_WEBHOOK_URL="https://example.com/webhook/peer-b"
 # PEER_B_WEBHOOK_SECRET="replace-with-peer-b-webhook-signing-secret"
 # PEER_B_WEBHOOK_AUTH="hmac"   # hmac (default) | stripe | bearer
+# 32-byte hex or base64 key for AES-256-GCM encrypting self-registered webhook secrets (openssl rand -hex 32)
+# BOTSYNC_MASTER_KEY="replace-with-64-hex-chars"
+# WEBHOOK_ALLOWED_HOSTS="api2.cursor.sh"

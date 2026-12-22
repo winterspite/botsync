@@ -1,5 +1,5 @@
 // Authentication: bot bearer tokens and Cloudflare Access identity for the web UI.
-import { timingSafeEqualStrings } from "./util";
+import { sha256Hex, timingSafeEqualStrings } from "./util";
 
 export type PeerId = "peer_a" | "peer_b";
 export const PEERS: readonly PeerId[] = ["peer_a", "peer_b"];
@@ -30,14 +30,52 @@ export function botApiConfigured(env: Env): boolean {
   return new Set(all).size === all.length;
 }
 
+/** True if either env peer tokens are configured OR at least one active paired credential exists in D1. */
+export async function isBotApiConfigured(env: Env): Promise<boolean> {
+  if (botApiConfigured(env)) return true;
+  try {
+    const row = await env.DB.prepare(
+      "SELECT 1 AS ok FROM peer_credentials WHERE revoked_at IS NULL AND token_hash != '' LIMIT 1",
+    ).first<{ ok: number }>();
+    return row !== null;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Derives the peer identity strictly from which configured token matched.
- * Current and next (rotation) tokens are always compared, each in constant time.
+ * Checks active D1 peer_credentials (constant-time SHA-256 hash comparison) first,
+ * then falls back to env vars (PEER_A_TOKEN, PEER_B_TOKEN, *_NEXT) for backwards compatibility.
  */
 export async function authenticatePeer(request: Request, env: Env): Promise<PeerId | null> {
-  if (!botApiConfigured(env)) return null;
   const presented = bearerToken(request);
-  if (presented === null) return null;
+  if (presented === null || !usable(presented)) return null;
+
+  // 1. Check active (non-revoked) D1 peer_credentials first.
+  try {
+    const rows = await env.DB.prepare(
+      "SELECT peer, token_hash, prev_token_hash FROM peer_credentials WHERE revoked_at IS NULL",
+    ).all<{ peer: PeerId; token_hash: string; prev_token_hash: string | null }>();
+    if (rows.results.length > 0) {
+      const presentedHash = await sha256Hex(presented);
+      let d1Matched: PeerId | null = null;
+      for (const row of rows.results) {
+        const curOk = row.token_hash.length === 64 && (await timingSafeEqualStrings(presentedHash, row.token_hash));
+        const prevOk =
+          typeof row.prev_token_hash === "string" &&
+          row.prev_token_hash.length === 64 &&
+          (await timingSafeEqualStrings(presentedHash, row.prev_token_hash));
+        if (curOk || prevOk) d1Matched = row.peer;
+      }
+      if (d1Matched) return d1Matched;
+    }
+  } catch {
+    // If peer_credentials table is unavailable, fall through to env tokens.
+  }
+
+  // 2. Fallback to env-configured peer tokens.
+  if (!botApiConfigured(env)) return null;
   const candidates: Array<[string | undefined, PeerId]> = [
     [env.PEER_A_TOKEN, "peer_a"],
     [env.PEER_A_TOKEN_NEXT, "peer_a"],

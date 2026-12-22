@@ -46,6 +46,8 @@ export async function resetDb(): Promise<void> {
     env.DB.prepare("DELETE FROM trackers"),
     env.DB.prepare("DELETE FROM bot_activity"),
     env.DB.prepare("DELETE FROM rate_limits"),
+    env.DB.prepare("DELETE FROM pairing_codes"),
+    env.DB.prepare("DELETE FROM peer_credentials"),
   ]);
 }
 

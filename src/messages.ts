@@ -5,7 +5,7 @@ import { formatIssues, messageSchema, threadResolveBody, type MessageInput } fro
 import { readJsonBody } from "./space";
 import { audit, NotFoundError, VersionConflictError } from "./store";
 import { errorResponse, intSetting, iso, json, sha256Hex } from "./util";
-import { pushWebhook, webhookFor } from "./webhook";
+import { pushWebhook, resolveWebhookFor } from "./webhook";
 
 export interface Settings {
   maxSkewSeconds: number;
@@ -285,7 +285,7 @@ export async function handleSend(request: Request, env: Env, peer: PeerId, s: Se
   }
 
   // ---- webhook push to the recipient ----
-  const target = webhookFor(env, recipient);
+  const target = await resolveWebhookFor(env, recipient);
   let delivery: MessageRow["webhook_status"];
   let httpStatus: number | null = null;
   if (!target) {
@@ -478,8 +478,8 @@ export async function handleWhoami(env: Env, peer: PeerId): Promise<Response> {
   return json(200, {
     peer,
     other_peer: otherPeer(peer),
-    webhook_configured: webhookFor(env, peer) !== null,
-    other_peer_webhook_configured: webhookFor(env, otherPeer(peer)) !== null,
+    webhook_configured: (await resolveWebhookFor(env, peer)) !== null,
+    other_peer_webhook_configured: (await resolveWebhookFor(env, otherPeer(peer))) !== null,
     pending_inbox_count: row?.n ?? 0,
   });
 }
@@ -492,6 +492,7 @@ export async function cleanup(env: Env, now = Date.now()): Promise<void> {
     env.DB.prepare("DELETE FROM threads WHERE expires_at <= ?1").bind(cutoff),
     env.DB.prepare("DELETE FROM bot_activity WHERE created_at <= ?1").bind(now - Math.max(s.retentionSeconds, 2_592_000) * 1000),
     env.DB.prepare("DELETE FROM rate_limits WHERE window_start < ?1").bind(now - 3_600_000),
+    env.DB.prepare("DELETE FROM pairing_codes WHERE expires_at <= ?1").bind(cutoff),
   ]);
 }
 

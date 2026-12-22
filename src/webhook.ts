@@ -1,5 +1,6 @@
-// Outbound webhook push to the other peer's server-side configured webhook URL.
-import { validateWebhookUrl } from "./ssrf";
+// Outbound webhook push to the other peer's configured webhook URL (D1 paired or server-side env).
+import { decryptSecret } from "./crypto";
+import { validateSelfRegisteredWebhookUrl, validateWebhookUrl } from "./ssrf";
 import { hex } from "./util";
 
 export type WebhookAuth = "hmac" | "stripe" | "bearer";
@@ -60,6 +61,52 @@ export function webhookFor(env: Env, peer: "peer_a" | "peer_b"): WebhookTarget |
   const t: WebhookTarget = { url: v.url, auth };
   if (secret) t.secret = secret;
   return t;
+}
+
+/**
+ * Resolves the webhook target for a recipient peer.
+ * Prefers active D1 peer_credentials (decrypted with BOTSYNC_MASTER_KEY) when configured,
+ * otherwise falls back to server-side env vars (PEER_*_WEBHOOK_URL / SECRET / AUTH).
+ */
+export async function resolveWebhookFor(env: Env, peer: "peer_a" | "peer_b"): Promise<WebhookTarget | null> {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT webhook_url, webhook_secret_enc, webhook_auth FROM peer_credentials WHERE peer = ?1 AND revoked_at IS NULL",
+    )
+      .bind(peer)
+      .first<{ webhook_url: string | null; webhook_secret_enc: string | null; webhook_auth: string | null }>();
+    if (row && row.webhook_url) {
+      const v = validateSelfRegisteredWebhookUrl(row.webhook_url, env);
+      if (!v.ok) {
+        console.error(JSON.stringify({ message: "paired webhook url rejected", peer, reason: v.reason }));
+        return null;
+      }
+      const auth = parseWebhookAuth(row.webhook_auth ?? undefined);
+      if (!auth) {
+        console.error(JSON.stringify({ message: "paired webhook auth mode invalid", peer }));
+        return null;
+      }
+      let secret: string | undefined;
+      if (row.webhook_secret_enc) {
+        const dec = await decryptSecret(env.BOTSYNC_MASTER_KEY, row.webhook_secret_enc);
+        if (!dec) {
+          console.error(JSON.stringify({ message: "paired webhook secret decrypt failed", peer }));
+          return null;
+        }
+        secret = dec;
+      }
+      if (auth !== "hmac" && !secret) {
+        console.error(JSON.stringify({ message: "paired webhook auth mode requires a secret", peer, auth }));
+        return null;
+      }
+      const t: WebhookTarget = { url: v.url, auth };
+      if (secret) t.secret = secret;
+      return t;
+    }
+  } catch {
+    // Fall through to env webhook if peer_credentials is unavailable.
+  }
+  return webhookFor(env, peer);
 }
 
 export async function buildWebhookHeaders(target: WebhookTarget, messageId: string, timestamp: string, body: string) {

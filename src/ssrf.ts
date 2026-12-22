@@ -1,4 +1,4 @@
-// SSRF-safe validation for server-side configured outbound webhook URLs.
+// SSRF-safe validation for outbound webhook URLs.
 
 const BLOCKED_HOST_SUFFIXES = [
   ".localhost",
@@ -10,6 +10,24 @@ const BLOCKED_HOST_SUFFIXES = [
   ".corp",
   ".home.arpa",
 ];
+
+export const DEFAULT_WEBHOOK_ALLOWED_HOSTS = "api2.cursor.sh";
+
+/**
+ * Parses WEBHOOK_ALLOWED_HOSTS into a set of lowercased exact hostnames.
+ * Defaults to "api2.cursor.sh" when unset or blank.
+ */
+export function allowedWebhookHosts(env: Env): Set<string> {
+  const raw = env.WEBHOOK_ALLOWED_HOSTS && env.WEBHOOK_ALLOWED_HOSTS.trim() !== ""
+    ? env.WEBHOOK_ALLOWED_HOSTS
+    : DEFAULT_WEBHOOK_ALLOWED_HOSTS;
+  return new Set(
+    raw
+      .split(",")
+      .map((h) => h.trim().toLowerCase().replace(/\.$/, ""))
+      .filter((h) => h.length > 0 && h.length <= 253 && /^[a-z0-9.-]+$/.test(h) && h.includes(".")),
+  );
+}
 
 /**
  * Only https URLs with a public DNS hostname are allowed: no credentials, no IP literals
@@ -43,4 +61,21 @@ export function validateWebhookUrl(raw: unknown): { ok: true; url: string } | { 
     return { ok: false, reason: "webhook host is invalid" };
   }
   return { ok: true, url: u.toString() };
+}
+
+/**
+ * Validates a bot self-registered webhook URL: must pass SSRF validation AND match
+ * an exact hostname in WEBHOOK_ALLOWED_HOSTS (default: api2.cursor.sh).
+ */
+export function validateSelfRegisteredWebhookUrl(
+  raw: unknown,
+  env: Env,
+): { ok: true; url: string } | { ok: false; reason: string } {
+  const v = validateWebhookUrl(raw);
+  if (!v.ok) return v;
+  const host = new URL(v.url).hostname.toLowerCase().replace(/\.$/, "");
+  if (!allowedWebhookHosts(env).has(host)) {
+    return { ok: false, reason: "webhook host is not in WEBHOOK_ALLOWED_HOSTS" };
+  }
+  return v;
 }

@@ -47,6 +47,8 @@ DEFAULT_TTL_SECONDS = "604800"
 MAX_TTL_SECONDS = "2592000"
 MAX_HOPS_PER_THREAD = "6"
 RETENTION_SECONDS = "604800"
+# Comma-separated exact hostnames allowed for bot self-registered webhooks (default: api2.cursor.sh)
+WEBHOOK_ALLOWED_HOSTS = "api2.cursor.sh"
 # Cloudflare Access team domain, e.g. "your-team.cloudflareaccess.com" (not a secret, but deployment-specific).
 ACCESS_TEAM_DOMAIN = "<YOUR_TEAM>.cloudflareaccess.com"
 # Audience (AUD) tag of the Access application protecting the web UI.
@@ -64,3 +66,4 @@ ACCESS_AUD = "<YOUR_ACCESS_APP_AUD>"
 #   PEER_B_WEBHOOK_URL       optional https webhook that wakes peer_b's routine
 #   PEER_B_WEBHOOK_SECRET    optional secret for peer_b's webhook (HMAC signing secret, or the routine's Webhook key in bearer mode)
 #   PEER_B_WEBHOOK_AUTH      optional auth mode for pushes to peer_b: hmac (default), stripe, or bearer
+#   BOTSYNC_MASTER_KEY       32-byte key (64-char hex or base64) to AES-256-GCM encrypt paired webhook secrets at rest

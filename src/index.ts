@@ -1,5 +1,15 @@
 // botsync Worker entrypoint: shared-space UI (Cloudflare Access) + bot API (bearer tokens).
-import { authenticatePeer, authenticateUiUser, botApiConfigured } from "./auth";
+import { authenticatePeer, authenticateUiUser, isBotApiConfigured } from "./auth";
+import {
+  handleBotWebhookUpdate,
+  handlePairClaim,
+  handlePeerPairCreate,
+  handlePeerRevoke,
+  handlePeersList,
+  pairHtmlResponse,
+  pairJsResponse,
+  parsePeerId,
+} from "./pairing";
 import {
   cleanup,
   handleAck,
@@ -67,7 +77,7 @@ async function healthResponse(env: Env): Promise<Response> {
   }
   return json(dbOk ? 200 : 503, {
     ok: dbOk,
-    bot_api_configured: botApiConfigured(env),
+    bot_api_configured: await isBotApiConfigured(env),
     ui_configured: !!(env.ACCESS_TEAM_DOMAIN && env.ACCESS_AUD && env.ALLOWED_EMAILS),
   });
 }
@@ -80,8 +90,20 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
     return healthResponse(env);
   }
+  if (path === "/api/bot/pair") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
+    return pairHtmlResponse();
+  }
+  if (path === "/api/bot/pair.js") {
+    if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
+    return pairJsResponse();
+  }
+  if (path === "/api/bot/pair/claim") {
+    if (method !== "POST") return methodNotAllowed("POST");
+    return handlePairClaim(request, env, url);
+  }
 
-  if (!botApiConfigured(env)) return errorResponse(503, "not_configured", "bot API is not configured");
+  if (!(await isBotApiConfigured(env))) return errorResponse(503, "not_configured", "bot API is not configured");
   const peer = await authenticatePeer(request, env);
   if (!peer) {
     return errorResponse(401, "unauthorized", "missing or invalid bearer token", { "WWW-Authenticate": 'Bearer realm="botsync"' });
@@ -90,6 +112,10 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
   if (path === "/api/bot/whoami") {
     if (method !== "GET") return methodNotAllowed("GET");
     return handleWhoami(env, peer);
+  }
+  if (path === "/api/bot/webhook") {
+    if (method !== "POST") return methodNotAllowed("POST");
+    return handleBotWebhookUpdate(request, env, peer);
   }
   if (path === "/api/bot/messages") {
     if (method !== "POST") return methodNotAllowed("POST");
@@ -149,6 +175,25 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
     return json(200, { email: auth.email });
   }
   if (crossSiteWrite(request, url)) return errorResponse(403, "cross_site_blocked", "cross-site writes are not allowed");
+
+  if (path === "/api/peers") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handlePeersList(env);
+  }
+  let pm = /^\/api\/peers\/(peer_a|peer_b)\/pair$/.exec(path);
+  if (pm && pm[1]) {
+    if (method !== "POST") return methodNotAllowed("POST");
+    const p = parsePeerId(pm[1]);
+    if (!p) return errorResponse(404, "not_found", "not found");
+    return handlePeerPairCreate(env, url, { id: auth.email, kind: "human" }, p);
+  }
+  pm = /^\/api\/peers\/(peer_a|peer_b)\/revoke$/.exec(path);
+  if (pm && pm[1]) {
+    if (method !== "POST") return methodNotAllowed("POST");
+    const p = parsePeerId(pm[1]);
+    if (!p) return errorResponse(404, "not_found", "not found");
+    return handlePeerRevoke(env, { id: auth.email, kind: "human" }, p);
+  }
 
   let m = /^\/api\/threads\/([^/]+)\/resolve$/.exec(path);
   if (m && m[1]) {

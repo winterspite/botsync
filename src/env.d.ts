@@ -16,6 +16,10 @@ interface Env {
   PEER_A_WEBHOOK_AUTH?: string;
   /** Optional webhook auth mode for pushes to peer_b: "hmac" (default), "stripe" or "bearer". */
   PEER_B_WEBHOOK_AUTH?: string;
+  /** 32-byte key (64-char hex or base64) used to AES-256-GCM encrypt paired webhook secrets at rest. */
+  BOTSYNC_MASTER_KEY?: string;
+  /** Comma-separated exact hostnames allowed for self-registered webhooks (default: "api2.cursor.sh"). */
+  WEBHOOK_ALLOWED_HOSTS?: string;
   /** e.g. "your-team.cloudflareaccess.com" */
   ACCESS_TEAM_DOMAIN?: string;
   /** AUD tag of the Access application protecting the UI. */

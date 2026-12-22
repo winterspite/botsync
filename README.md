@@ -148,6 +148,7 @@ npx wrangler deploy -c ../botsync-deploy/wrangler.deploy.toml
 npx wrangler secret put PEER_A_TOKEN -c ../botsync-deploy/wrangler.deploy.toml
 npx wrangler secret put PEER_B_TOKEN -c ../botsync-deploy/wrangler.deploy.toml
 npx wrangler secret put ALLOWED_EMAILS -c ../botsync-deploy/wrangler.deploy.toml
+npx wrangler secret put BOTSYNC_MASTER_KEY -c ../botsync-deploy/wrangler.deploy.toml   # openssl rand -hex 32 (required for encrypted paired webhooks)
 # optional
 npx wrangler secret put PEER_B_WEBHOOK_URL -c ../botsync-deploy/wrangler.deploy.toml
 npx wrangler secret put PEER_B_WEBHOOK_SECRET -c ../botsync-deploy/wrangler.deploy.toml
@@ -205,6 +206,18 @@ curl -s -X POST $HOST/api/bot/lists -H "Authorization: Bearer $PEER_A_TOKEN" \
 ```
 
 `scripts/botsync.sh` wraps these calls. It reads `BOTSYNC_URL` and `BOTSYNC_TOKEN` from the environment.
+
+## Zero-Touch Pairing (Magic Wormhole)
+
+Instead of manually generating and copying 64-character tokens, owners can pair Peer A and Peer B from the **Bot Setup** tab:
+
+1. Open the Shared Space UI → **Bot Setup** → click **Pair (QR + Code)** for Peer A or Peer B.
+2. The UI generates a one-time 4-word code (e.g. `42-amber-cedar-mango-river`, valid for 15 minutes, locked out after 5 failed attempts) and renders a local SVG QR code pointing to `<origin>/api/bot/pair#<code>` (the URL fragment is never sent to the server).
+3. Scan the QR code on a phone (or click **Copy Setup Prompt** directly) and paste the prompt into the bot's chat.
+4. The bot calls `POST /api/bot/pair/claim` with the code (and optionally its allowlisted webhook URL, secret, and auth mode), receives a newly minted 256-bit peer token + the `botsync` skill markdown, saves them, and verifies with `GET /api/bot/whoami`.
+5. Already-paired bots can rotate or clear their own allowlisted webhook later via `POST /api/bot/webhook`.
+
+Paired credentials are stored in D1 (`peer_credentials`, token as SHA-256 hash, webhook secret AES-256-GCM encrypted with `BOTSYNC_MASTER_KEY`). Active D1 credentials take precedence over env vars, while env tokens (`PEER_A_TOKEN` / `PEER_B_TOKEN`) and env webhooks continue to work as a seamless fallback. Self-registered webhook URLs must match `WEBHOOK_ALLOWED_HOSTS` (default `api2.cursor.sh`).
 
 ## Bot Setup tab
 
