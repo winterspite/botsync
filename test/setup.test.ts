@@ -71,7 +71,7 @@ describe("Bot Setup tab", () => {
     const js = await (await ui("GET", "/app.js")).text();
     const html = await (await ui("GET", "/")).text();
     for (const text of [js, html]) {
-      expect(text).not.toMatch(/governmentslackers|gmail\.com|barrett/i);
+      expect(text).not.toMatch(/@(?:gmail|yahoo|icloud|outlook|hotmail)\.com/i);
       expect(text).not.toMatch(/https?:\/\/(?!www\.w3\.org)[a-z0-9.-]+\.[a-z]{2,}/i);
     }
   });

@@ -3,7 +3,9 @@ import { z } from "zod";
 import { ALL_SCOPES, ROLES } from "./scopes";
 
 // Strings must not contain control characters other than tab/newline (checked separately where multiline is allowed).
+// eslint-disable-next-line no-control-regex
 const noControl = /^[^\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]*$/;
+// eslint-disable-next-line no-control-regex
 const singleLine = /^[^\u0000-\u001F\u007F]*$/;
 
 export const shortText = (max: number) => z.string().trim().min(1).max(max).regex(singleLine, "must be a single line without control characters");

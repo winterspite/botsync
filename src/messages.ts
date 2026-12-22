@@ -670,15 +670,39 @@ export async function handleSentStatus(env: Env, member: AuthenticatedMember, id
   return json(200, sendResult(row, deliveries, false));
 }
 
-export async function handleThreadGet(env: Env, id: string): Promise<Response> {
+async function isThreadParticipant(db: D1Database, threadId: string, memberId: string): Promise<boolean> {
+  const row = await db
+    .prepare(
+      "SELECT 1 AS ok FROM messages m " +
+        "LEFT JOIN message_deliveries d ON d.message_id = m.id AND d.recipient_id = ?2 " +
+        "WHERE m.thread_id = ?1 AND (m.sender = ?2 OR d.recipient_id IS NOT NULL) LIMIT 1",
+    )
+    .bind(threadId, memberId)
+    .first<{ ok: number }>();
+  return row !== null;
+}
+
+export async function handleThreadGet(env: Env, id: string, memberId?: string): Promise<Response> {
   if (!THREAD_ID_RE.test(id)) return errorResponse(404, "not_found", "thread not found");
   const t = await getThread(env.DB, id);
   if (!t) return errorResponse(404, "not_found", "thread not found");
+  if (memberId !== undefined) {
+    const rows = await env.DB.prepare(
+      "SELECT DISTINCT m.* FROM messages m " +
+        "LEFT JOIN message_deliveries d ON d.message_id = m.id AND d.recipient_id = ?2 " +
+        "WHERE m.thread_id = ?1 AND (m.sender = ?2 OR d.recipient_id IS NOT NULL) ORDER BY m.seq ASC LIMIT 500",
+    )
+      .bind(id, memberId)
+      .all<MessageRow>();
+    const visible = rows.results ?? [];
+    if (visible.length === 0) return errorResponse(404, "not_found", "thread not found");
+    return json(200, { thread: threadOut(t, Date.now()), messages: visible.map(messageOut) });
+  }
   const rows = await env.DB.prepare("SELECT * FROM messages WHERE thread_id = ?1 ORDER BY seq ASC LIMIT 500").bind(id).all<MessageRow>();
   return json(200, { thread: threadOut(t, Date.now()), messages: (rows.results ?? []).map(messageOut) });
 }
 
-export async function handleThreadsList(url: URL, env: Env): Promise<Response> {
+export async function handleThreadsList(url: URL, env: Env, memberId?: string): Promise<Response> {
   const status = url.searchParams.get("status");
   if (status !== null && !["open", "resolved", "expired"].includes(status)) {
     return errorResponse(400, "invalid_request", "status must be open, resolved or expired");
@@ -691,9 +715,21 @@ export async function handleThreadsList(url: URL, env: Env): Promise<Response> {
   }
   const now = Date.now();
   let where = "1 = 1";
-  if (status === "open") where = "status = 'open' AND expires_at > ?1";
-  else if (status === "resolved") where = "status = 'resolved'";
-  else if (status === "expired") where = "status = 'open' AND expires_at <= ?1";
+  if (status === "open") where = "threads.status = 'open' AND threads.expires_at > ?1";
+  else if (status === "resolved") where = "threads.status = 'resolved'";
+  else if (status === "expired") where = "threads.status = 'open' AND threads.expires_at <= ?1";
+  if (memberId !== undefined) {
+    const rows = await env.DB.prepare(
+      "SELECT * FROM threads WHERE " +
+        where +
+        " AND EXISTS (SELECT 1 FROM messages m LEFT JOIN message_deliveries d ON d.message_id = m.id AND d.recipient_id = ?3 " +
+        "WHERE m.thread_id = threads.id AND (m.sender = ?3 OR d.recipient_id IS NOT NULL)) " +
+        "ORDER BY updated_at DESC LIMIT ?2",
+    )
+      .bind(now, limit, memberId)
+      .all<ThreadRow>();
+    return json(200, { threads: (rows.results ?? []).map((t) => threadOut(t, now)) });
+  }
   const rows = await env.DB.prepare("SELECT * FROM threads WHERE " + where + " ORDER BY updated_at DESC LIMIT ?2").bind(now, limit).all<ThreadRow>();
   return json(200, { threads: (rows.results ?? []).map((t) => threadOut(t, now)) });
 }
@@ -704,6 +740,9 @@ export async function handleThreadResolve(request: Request, env: Env, actor: { i
   if (!body.ok) return body.response;
   const t = await getThread(env.DB, id);
   if (!t) return errorResponse(404, "not_found", "thread not found");
+  if (actor.kind === "bot" && !(await isThreadParticipant(env.DB, id, actor.id))) {
+    return errorResponse(404, "not_found", "thread not found");
+  }
   const now = Date.now();
   if (body.value.status === "open") {
     await env.DB.prepare("UPDATE threads SET status = 'open', resolved_by = NULL, resolved_at = NULL, updated_at = ?2 WHERE id = ?1").bind(id, now).run();

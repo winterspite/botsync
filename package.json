@@ -8,14 +8,19 @@
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "check": "tsc --noEmit && vitest run"
+    "lint": "eslint src test",
+    "check": "tsc --noEmit && npm run lint && vitest run"
   },
   "dependencies": {
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.13.2",
-    "typescript": "^7.1.2",
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.77.0",
     "vitest": "^4.1.12",
     "wrangler": "^4.176.2"
   }

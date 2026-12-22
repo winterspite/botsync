@@ -345,7 +345,7 @@ describe("/api/bot/pair & /api/bot/pair.js (Access bypass, strict CSP)", () => {
     expect(js).toContain("Copy Setup Prompt");
     expect(js).toContain("/api/bot/pair/claim");
     expect(js).not.toMatch(/innerHTML|insertAdjacentHTML|outerHTML|document\.write|eval\(/);
-    expect(js).not.toMatch(/governmentslackers|gmail\.com|barrett/i);
+    expect(js).not.toMatch(/@(?:gmail|yahoo|icloud|outlook|hotmail)\.com/i);
   });
 
   it("ships pure-JS SVG QR code generator and Zero-Touch Pairing in /app.js", async () => {

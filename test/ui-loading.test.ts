@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 describe("UI script loading", () => {
-  it("closes the /app.js script tag with a real <\/script> end tag", async () => {
+  it("closes the /app.js script tag with a real </script> end tag", async () => {
     const html = await (await ui("GET", "/")).text();
     const start = html.indexOf('<script src="/app.js"');
     expect(start).toBeGreaterThan(-1);

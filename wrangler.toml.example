@@ -46,6 +46,7 @@ WEBHOOK_TIMEOUT_MS = "7000"
 DEFAULT_TTL_SECONDS = "604800"
 MAX_TTL_SECONDS = "2592000"
 MAX_HOPS_PER_THREAD = "6"
+MAX_REPLIES_PER_MEMBER_PER_THREAD = "3"
 RETENTION_SECONDS = "604800"
 # Comma-separated exact hostnames allowed for bot self-registered webhooks (default: api2.cursor.sh)
 WEBHOOK_ALLOWED_HOSTS = "api2.cursor.sh"

@@ -30,6 +30,14 @@ import { NotFoundError, VersionConflictError } from "./store";
 import { errorResponse, json, SECURITY_HEADERS } from "./util";
 import { APP_JS, INDEX_HTML, UI_CSP } from "./ui";
 
+function safeDecode(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 function methodNotAllowed(allow: string): Response {
   return errorResponse(405, "method_not_allowed", "method not allowed", { Allow: allow });
 }
@@ -71,7 +79,7 @@ function crossSiteWrite(request: Request, url: URL): boolean {
 }
 
 async function healthResponse(env: Env): Promise<Response> {
-  let dbOk = false;
+  let dbOk: boolean;
   try {
     await env.DB.prepare("SELECT 1").first();
     dbOk = true;
@@ -140,17 +148,21 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
   }
   if (path === "/api/bot/threads") {
     if (method !== "GET") return methodNotAllowed("GET");
-    return handleThreadsList(url, env);
+    return handleThreadsList(url, env, member.id);
   }
   m = /^\/api\/bot\/threads\/([^/]+)$/.exec(path);
   if (m && m[1]) {
     if (method !== "GET") return methodNotAllowed("GET");
-    return handleThreadGet(env, decodeURIComponent(m[1]));
+    const tid = safeDecode(m[1]);
+    if (tid === null) return errorResponse(400, "invalid_request", "invalid thread id encoding");
+    return handleThreadGet(env, tid, member.id);
   }
   m = /^\/api\/bot\/threads\/([^/]+)\/resolve$/.exec(path);
   if (m && m[1]) {
     if (method !== "POST") return methodNotAllowed("POST");
-    return handleThreadResolve(request, env, { id: member.id, kind: "bot" }, decodeURIComponent(m[1]));
+    const tid = safeDecode(m[1]);
+    if (tid === null) return errorResponse(400, "invalid_request", "invalid thread id encoding");
+    return handleThreadResolve(request, env, { id: member.id, kind: "bot" }, tid);
   }
 
   const space = await handleSpace(request, env, { id: member.id, kind: "bot" }, "/api/bot", url, member.scopes);
@@ -188,14 +200,18 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
   let mm = /^\/api\/members\/([^/]+)\/pair$/.exec(path);
   if (mm && mm[1]) {
     if (method !== "POST") return methodNotAllowed("POST");
-    const mid = parseMemberId(decodeURIComponent(mm[1]));
+    const decoded = safeDecode(mm[1]);
+    if (decoded === null) return errorResponse(400, "invalid_request", "invalid member id encoding");
+    const mid = parseMemberId(decoded);
     if (!mid) return errorResponse(404, "not_found", "not found");
     return handleMemberPairCreate(env, url, { id: auth.email, kind: "human" }, mid);
   }
   mm = /^\/api\/members\/([^/]+)\/revoke$/.exec(path);
   if (mm && mm[1]) {
     if (method !== "POST") return methodNotAllowed("POST");
-    const mid = parseMemberId(decodeURIComponent(mm[1]));
+    const decoded = safeDecode(mm[1]);
+    if (decoded === null) return errorResponse(400, "invalid_request", "invalid member id encoding");
+    const mid = parseMemberId(decoded);
     if (!mid) return errorResponse(404, "not_found", "not found");
     return handleMemberRevoke(env, { id: auth.email, kind: "human" }, mid);
   }
@@ -220,10 +236,12 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
     return handleMemberRevoke(env, { id: auth.email, kind: "human" }, p);
   }
 
-  let m = /^\/api\/threads\/([^/]+)\/resolve$/.exec(path);
+  const m = /^\/api\/threads\/([^/]+)\/resolve$/.exec(path);
   if (m && m[1]) {
     if (method !== "POST") return methodNotAllowed("POST");
-    return handleThreadResolve(request, env, { id: auth.email, kind: "human" }, decodeURIComponent(m[1]));
+    const tid = safeDecode(m[1]);
+    if (tid === null) return errorResponse(400, "invalid_request", "invalid thread id encoding");
+    return handleThreadResolve(request, env, { id: auth.email, kind: "human" }, tid);
   }
   if (path === "/api/threads") {
     if (method !== "GET") return methodNotAllowed("GET");

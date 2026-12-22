@@ -72,10 +72,13 @@ export function webhookFor(env: Env, peer: "peer_a" | "peer_b"): WebhookTarget |
 export async function resolveWebhookFor(env: Env, memberId: string): Promise<WebhookTarget | null> {
   try {
     const row = await env.DB.prepare(
-      "SELECT webhook_url, webhook_secret_enc, webhook_auth FROM members WHERE id = ?1 AND revoked_at IS NULL",
+      "SELECT revoked_at, webhook_url, webhook_secret_enc, webhook_auth FROM members WHERE id = ?1",
     )
       .bind(memberId)
-      .first<{ webhook_url: string | null; webhook_secret_enc: string | null; webhook_auth: string | null }>();
+      .first<{ revoked_at: number | null; webhook_url: string | null; webhook_secret_enc: string | null; webhook_auth: string | null }>();
+    if (row && row.revoked_at !== null) {
+      return null;
+    }
     if (row && row.webhook_url) {
       const v = validateSelfRegisteredWebhookUrl(row.webhook_url, env);
       if (!v.ok) {
@@ -90,7 +93,7 @@ export async function resolveWebhookFor(env: Env, memberId: string): Promise<Web
       let secret: string | undefined;
       if (row.webhook_secret_enc) {
         const dec = await decryptSecret(env.BOTSYNC_MASTER_KEY, row.webhook_secret_enc);
-        if (!dec) {
+        if (!dec || /[\r\n]/.test(dec)) {
           console.error(JSON.stringify({ message: "paired webhook secret decrypt failed", member_id: memberId }));
           return null;
         }

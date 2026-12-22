@@ -122,7 +122,7 @@ describe("webhook auth modes", () => {
   });
 
   it("invalid auth mode disables the webhook (inbox_only) without leaking anything", async () => {
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const { res, text } = await sendWith({ PEER_B_WEBHOOK_AUTH: "basic" });
     expect(res.status).toBe(202);
     expect(JSON.parse(text).delivery).toBe("inbox_only");
@@ -135,7 +135,7 @@ describe("webhook auth modes", () => {
   });
 
   it.each(["bearer", "stripe"])("%s mode without a secret disables the webhook", async (mode) => {
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
     const { res, text } = await sendWith({ PEER_B_WEBHOOK_AUTH: mode, PEER_B_WEBHOOK_SECRET: undefined });
     expect(res.status).toBe(202);
     expect(JSON.parse(text).delivery).toBe("inbox_only");

@@ -297,7 +297,7 @@ describe("N-member host-owned rooms", () => {
     const noEnv = { PEER_A_TOKEN: undefined, PEER_B_TOKEN: undefined };
     const alice = await createAndPairMember({ display_name: "Alice", role: "owner", id: "alice" }, undefined, noEnv);
     const bob = await createAndPairMember({ display_name: "Bob", role: "member", id: "bob" }, undefined, noEnv);
-    const carol = await createAndPairMember({ display_name: "Carol", role: "member", id: "carol" }, undefined, noEnv);
+    await createAndPairMember({ display_name: "Carol", role: "member", id: "carol" }, undefined, noEnv);
 
     // 1. Default broadcast sets no_reply: true -> Bob's reply is rejected with 409 no_reply
     const b1 = await (

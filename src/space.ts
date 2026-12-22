@@ -93,6 +93,12 @@ export async function handleSpace(
   // ---- activity ----
   if (seg[0] === "activity" && seg.length === 1) {
     if (method !== "GET") return methodNotAllowed("GET");
+    // Activity log summarizes lists, planners, trackers, and messages across the room;
+    // require full resource read scopes so restricted guests cannot read private summaries.
+    for (const req of ["lists:read", "planners:read", "trackers:read"] as const) {
+      const denied = requireScope(scopes, req);
+      if (denied) return denied;
+    }
     let limit = 50;
     const l = url.searchParams.get("limit");
     if (l !== null) {
