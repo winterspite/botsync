@@ -1,4 +1,5 @@
 // botsync Worker entrypoint: shared-space UI (Cloudflare Access) + N-member bot API (bearer tokens).
+import { handleApprovalDecision, handleApprovalsList } from "./approvals";
 import { authenticateMember, authenticateUiUser, isBotApiConfigured } from "./auth";
 import {
   handleBotWebhookUpdate,
@@ -204,6 +205,26 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
   if (path === "/api/threads") {
     if (method !== "GET") return methodNotAllowed("GET");
     return handleThreadsList(url, env);
+  }
+  const td = /^\/api\/threads\/([^/]+)$/.exec(path);
+  if (td && td[1]) {
+    if (method !== "GET") return methodNotAllowed("GET");
+    const tid = safeDecode(td[1]);
+    if (tid === null) return errorResponse(400, "invalid_request", "invalid thread id encoding");
+    return handleThreadGet(env, tid);
+  }
+
+  // Human Approvals inbox
+  if (path === "/api/approvals") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handleApprovalsList(url, env);
+  }
+  const am = /^\/api\/approvals\/([^/]+)\/([^/]+)$/.exec(path);
+  if (am && am[1] && am[2]) {
+    if (method !== "POST") return methodNotAllowed("POST");
+    const aid = safeDecode(am[2]);
+    if (aid === null) return errorResponse(400, "invalid_request", "invalid approval id encoding");
+    return handleApprovalDecision(request, env, { id: auth.email, kind: "human" }, am[1], aid);
   }
 
   const space = await handleSpace(request, env, { id: auth.email, kind: "human" }, "/api", url);

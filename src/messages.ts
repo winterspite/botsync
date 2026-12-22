@@ -4,6 +4,7 @@ import { applyMessage } from "./apply";
 import { MESSAGE_TYPES, messageSchema, threadResolveBody, type MessageInput } from "./schemas";
 import { requiredScopeForMessageType, requireScope } from "./scopes";
 import { readJsonBody } from "./space";
+import { actionDecisionsForMessages } from "./approvals";
 import { audit, NotFoundError, VersionConflictError } from "./store";
 import { errorResponse, intSetting, iso, json, parseLimit, sha256Hex, UUID_RE } from "./util";
 import { pushWebhook, resolveWebhookFor } from "./webhook";
@@ -712,8 +713,91 @@ export async function handleThreadGet(env: Env, id: string, memberId?: string): 
     if (visible.length === 0) return errorResponse(404, "not_found", "thread not found");
     return json(200, { thread: threadOut(t, Date.now()), messages: visible.map(messageOut) });
   }
-  const rows = await env.DB.prepare("SELECT * FROM messages WHERE thread_id = ?1 ORDER BY seq ASC LIMIT 500").bind(id).all<MessageRow>();
-  return json(200, { thread: threadOut(t, Date.now()), messages: (rows.results ?? []).map(messageOut) });
+  const [rows, parts] = await Promise.all([
+    env.DB.prepare("SELECT * FROM messages WHERE thread_id = ?1 ORDER BY seq ASC LIMIT 500").bind(id).all<MessageRow>(),
+    env.DB
+      .prepare(
+        "SELECT sender AS id FROM messages WHERE thread_id = ?1 UNION SELECT d.recipient_id AS id FROM message_deliveries d " +
+          "INNER JOIN messages m ON m.id = d.message_id WHERE m.thread_id = ?1 ORDER BY id ASC",
+      )
+      .bind(id)
+      .all<{ id: string }>(),
+  ]);
+  const messages = rows.results ?? [];
+  const decisions = await actionDecisionsForMessages(env.DB, messages.filter((m) => m.type === "action_proposal").map((m) => m.id));
+  return json(200, {
+    thread: { ...threadOut(t, Date.now()), participants: (parts.results ?? []).map((r) => r.id), message_count: messages.length },
+    messages: messages.map((m) => ({ ...messageOut(m), owner_decision: decisions.get(m.id) ?? null })),
+  });
+}
+
+function previewText(type: string, payloadJson: string): string {
+  let p: Record<string, unknown> = {};
+  try {
+    const v = JSON.parse(payloadJson) as unknown;
+    if (v !== null && typeof v === "object") p = v as Record<string, unknown>;
+  } catch {
+    p = {};
+  }
+  const pick = (...keys: string[]): string => {
+    for (const k of keys) {
+      const v = p[k];
+      if (typeof v === "string" && v.trim().length > 0) return v.trim();
+    }
+    return "";
+  };
+  let text: string;
+  switch (type) {
+    case "propose_event":
+      text = 'Proposed event "' + pick("title") + '"';
+      break;
+    case "free_busy_response":
+      text = "Free/busy: " + pick("availability");
+      break;
+    case "list_update":
+    case "plan_update":
+    case "tracker_update":
+      text = type.replace("_", " ") + ": " + pick("action") + (pick("text", "title", "name") ? " " + pick("text", "title", "name") : "");
+      break;
+    case "query_response":
+      text = "Query response: " + pick("status") + (pick("answer") ? " - " + pick("answer") : "");
+      break;
+    case "action_proposal":
+      text = "Action proposal: " + pick("summary", "action", "text");
+      break;
+    case "action_result":
+      text = "Action result: " + pick("status") + (pick("summary") ? " - " + pick("summary") : "");
+      break;
+    default:
+      text = pick("text", "summary", "subject");
+  }
+  return text.replace(/\s+/g, " ").slice(0, 160);
+}
+
+/** Human Threads viewer summary: participants, message count, and the latest message preview. */
+async function humanThreadSummary(db: D1Database, t: ThreadRow, now: number) {
+  const [countRow, last, parts] = await Promise.all([
+    db.prepare("SELECT COUNT(*) AS n FROM messages WHERE thread_id = ?1").bind(t.id).first<{ n: number }>(),
+    db.prepare("SELECT id, sender, recipient, type, payload, created_at FROM messages WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1")
+      .bind(t.id)
+      .first<{ id: string; sender: string; recipient: string; type: string; payload: string; created_at: number }>(),
+    db
+      .prepare(
+        "SELECT sender AS id FROM messages WHERE thread_id = ?1 UNION SELECT d.recipient_id AS id FROM message_deliveries d " +
+          "INNER JOIN messages m ON m.id = d.message_id WHERE m.thread_id = ?1 ORDER BY id ASC",
+      )
+      .bind(t.id)
+      .all<{ id: string }>(),
+  ]);
+  return {
+    ...threadOut(t, now),
+    participants: (parts.results ?? []).map((r) => r.id),
+    message_count: countRow?.n ?? 0,
+    last_message_at: iso(last?.created_at ?? t.updated_at),
+    last_message: last
+      ? { id: last.id, from: last.sender, to: last.recipient, type: last.type, preview: previewText(last.type, last.payload), created_at: iso(last.created_at) }
+      : null,
+  };
 }
 
 export async function handleThreadsList(url: URL, env: Env, memberId?: string): Promise<Response> {
@@ -741,7 +825,7 @@ export async function handleThreadsList(url: URL, env: Env, memberId?: string): 
     return json(200, { threads: (rows.results ?? []).map((t) => threadOut(t, now)) });
   }
   const rows = await env.DB.prepare("SELECT * FROM threads WHERE " + where + " ORDER BY updated_at DESC LIMIT ?2").bind(now, limit).all<ThreadRow>();
-  return json(200, { threads: (rows.results ?? []).map((t) => threadOut(t, now)) });
+  return json(200, { threads: await Promise.all((rows.results ?? []).map((t) => humanThreadSummary(env.DB, t, now))) });
 }
 
 export async function handleThreadResolve(request: Request, env: Env, actor: { id: string; kind: "bot" | "human" }, id: string): Promise<Response> {

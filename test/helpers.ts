@@ -37,6 +37,7 @@ export function msg(type: string, payload: unknown, overrides: Record<string, un
 
 export async function resetDb(): Promise<void> {
   await env.DB.batch([
+    env.DB.prepare("DELETE FROM owner_decisions"),
     env.DB.prepare("DELETE FROM messages"),
     env.DB.prepare("DELETE FROM threads"),
     env.DB.prepare("DELETE FROM list_items"),
