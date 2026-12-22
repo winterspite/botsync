@@ -253,6 +253,18 @@ Instead of manually generating and copying 64-character tokens, owners can add a
 
 Paired credentials are stored in D1 (`members`, token as SHA-256 hash, webhook secret AES-256-GCM encrypted with `BOTSYNC_MASTER_KEY`). Active D1 credentials take precedence over env vars, while legacy env tokens (`PEER_A_TOKEN` / `PEER_B_TOKEN`) and env webhooks continue to work as a fallback (to fully disable a legacy env token, remove it with `wrangler secret delete`). Self-registered webhook URLs must match `WEBHOOK_ALLOWED_HOSTS` (default `api2.cursor.sh`).
 
+## Scoped Spaces & Per-Space Roles
+
+A single botsync deployment can host multiple isolated **Spaces** (for example `Household`, `Topsail`, `Trip`, `Concerts`), each with its own Lists, Planners, and Trackers:
+
+- Existing data automatically lives in the default `household` space so existing bots keep working with zero changes.
+- Owners manage spaces and collaborators in the web UI's **Space Switcher** bar (or via `GET/POST /api/spaces`, `PATCH/DELETE /api/spaces/:id`, and `GET/PUT/DELETE /api/spaces/:id/members/:member_id`).
+- Each space membership has a role enforced server-side alongside token scopes:
+  - **`view`** — read lists, items, comments, planners, and trackers in that space.
+  - **`use`** — everything in `view`, plus add/check/update list items, post/delete own comments, RSVP/update notes on planners, and record tracker entries.
+  - **`edit`** — everything in `use`, plus create, rename, archive, and delete lists, planners, and trackers in that space.
+- Bots call `GET /api/bot/spaces` to discover the spaces they belong to and can filter with `?space_id=<id>` or pass `space_id` when creating resources (defaulting to `household`). Bots without membership in a space cannot list, read, comment on, or mutate any resource in it.
+
 ## Bot Setup tab
 
 The Shared Space UI has a **Bot Setup** tab with a reusable `botsync` skill, a one-shot onboarding prompt to paste into each bot, and a verification and safety cheat sheet, each with a Copy button. The server URL in these texts is filled in from the browser's `window.location.origin`, so nothing deployment-specific is stored in the repository. Tokens are never shown on the page. It also has an **Instant Webhooks** section explaining that bots can self-register allowlisted HTTPS webhooks (restricted to `WEBHOOK_ALLOWED_HOSTS`, default `api2.cursor.sh`, encrypted at rest with `BOTSYNC_MASTER_KEY`) during QR pairing or via `POST /api/bot/webhook`, while legacy server-side Worker secrets (`PEER_A_WEBHOOK_*` / `PEER_B_WEBHOOK_*`) remain supported. It describes connecting Grok Bot webhook routines directly with `bearer` or `stripe`, and notes that inbox polling is always the fallback.

@@ -95,8 +95,14 @@ export async function listActivity(db: D1Database, limit: number, beforeSeq: num
 // Lists
 // ---------------------------------------------------------------------------
 
+export interface SpaceFilter {
+  spaceId?: string;
+  allowedSpaceIds?: readonly string[];
+}
+
 interface ListRow {
   id: string;
+  space_id: string;
   name: string;
   archived: number;
   version: number;
@@ -136,6 +142,7 @@ export interface ItemInput {
 
 const listOut = (r: ListRow) => ({
   id: r.id,
+  space_id: r.space_id,
   name: r.name,
   archived: r.archived === 1,
   version: r.version,
@@ -173,22 +180,36 @@ async function commentCountsByType(db: D1Database, entityType: "list_item" | "pl
   return map;
 }
 
-export async function getLists(db: D1Database, includeArchived: boolean) {
+export async function getLists(db: D1Database, includeArchived: boolean, filter?: SpaceFilter) {
+  const allowedSet = filter?.allowedSpaceIds ? new Set(filter.allowedSpaceIds) : null;
+  if (allowedSet && allowedSet.size === 0) return [];
   const [lists, items, counts] = await Promise.all([
-    db
-      .prepare("SELECT * FROM lists WHERE (?1 = 1 OR archived = 0) ORDER BY created_at ASC LIMIT 500")
-      .bind(includeArchived ? 1 : 0)
-      .all<ListRow>(),
+    filter?.spaceId
+      ? db
+          .prepare("SELECT * FROM lists WHERE (?1 = 1 OR archived = 0) AND space_id = ?2 ORDER BY created_at ASC LIMIT 500")
+          .bind(includeArchived ? 1 : 0, filter.spaceId)
+          .all<ListRow>()
+      : db
+          .prepare("SELECT * FROM lists WHERE (?1 = 1 OR archived = 0) ORDER BY created_at ASC LIMIT 500")
+          .bind(includeArchived ? 1 : 0)
+          .all<ListRow>(),
     db.prepare("SELECT * FROM list_items ORDER BY position ASC, created_at ASC LIMIT 10000").all<ItemRow>(),
     commentCountsByType(db, "list_item"),
   ]);
+  const filteredLists = (lists.results ?? []).filter((l) => !allowedSet || allowedSet.has(l.space_id));
   const byList = new Map<string, ReturnType<typeof itemOut>[]>();
   for (const it of items.results ?? []) {
     const arr = byList.get(it.list_id) ?? [];
     arr.push(itemOut(it, counts.get(it.id) ?? 0));
     byList.set(it.list_id, arr);
   }
-  return (lists.results ?? []).map((l) => ({ ...listOut(l), items: byList.get(l.id) ?? [] }));
+  return filteredLists.map((l) => ({ ...listOut(l), items: byList.get(l.id) ?? [] }));
+}
+
+export async function getListSpaceId(db: D1Database, id: string): Promise<string> {
+  const row = await db.prepare("SELECT space_id FROM lists WHERE id = ?1").bind(id).first<{ space_id: string }>();
+  if (!row) throw new NotFoundError("list not found");
+  return row.space_id;
 }
 
 export async function getList(db: D1Database, id: string) {
@@ -228,14 +249,14 @@ async function bumpList(db: D1Database, id: string, actor: Actor, now: number, e
   if (res.meta.changes === 0) throw new VersionConflictError("list", id, (await requireList(db, id)).version);
 }
 
-export async function createList(db: D1Database, actor: Actor, name: string) {
+export async function createList(db: D1Database, actor: Actor, name: string, spaceId = "household") {
   const id = crypto.randomUUID();
   const now = Date.now();
   await db
-    .prepare("INSERT INTO lists (id, name, created_by, updated_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?3, ?4, ?4)")
-    .bind(id, name, actor.id, now)
+    .prepare("INSERT INTO lists (id, space_id, name, created_by, updated_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?5)")
+    .bind(id, spaceId, name, actor.id, now)
     .run();
-  await audit(db, actor, "list.create", "list", id, 'Created list "' + name + '"');
+  await audit(db, actor, "list.create", "list", id, 'Created list "' + name + '"', { space_id: spaceId });
   return getList(db, id);
 }
 
@@ -369,6 +390,7 @@ export async function deleteItem(db: D1Database, actor: Actor, listId: string, i
 
 interface PlannerRow {
   id: string;
+  space_id: string;
   title: string;
   notes: string | null;
   starts_at: string | null;
@@ -397,12 +419,27 @@ export interface PlannerInput {
   status?: "proposed" | "confirmed" | "cancelled";
 }
 
-export async function getPlanners(db: D1Database) {
+export async function getPlanners(db: D1Database, filter?: SpaceFilter) {
+  const allowedSet = filter?.allowedSpaceIds ? new Set(filter.allowedSpaceIds) : null;
+  if (allowedSet && allowedSet.size === 0) return [];
   const [rows, counts] = await Promise.all([
-    db.prepare("SELECT * FROM planners ORDER BY (starts_at IS NULL) ASC, starts_at ASC, created_at ASC LIMIT 1000").all<PlannerRow>(),
+    filter?.spaceId
+      ? db
+          .prepare("SELECT * FROM planners WHERE space_id = ?1 ORDER BY (starts_at IS NULL) ASC, starts_at ASC, created_at ASC LIMIT 1000")
+          .bind(filter.spaceId)
+          .all<PlannerRow>()
+      : db.prepare("SELECT * FROM planners ORDER BY (starts_at IS NULL) ASC, starts_at ASC, created_at ASC LIMIT 1000").all<PlannerRow>(),
     commentCountsByType(db, "planner"),
   ]);
-  return (rows.results ?? []).map((r) => plannerOut(r, counts.get(r.id) ?? 0));
+  return (rows.results ?? [])
+    .filter((r) => !allowedSet || allowedSet.has(r.space_id))
+    .map((r) => plannerOut(r, counts.get(r.id) ?? 0));
+}
+
+export async function getPlannerSpaceId(db: D1Database, id: string): Promise<string> {
+  const row = await db.prepare("SELECT space_id FROM planners WHERE id = ?1").bind(id).first<{ space_id: string }>();
+  if (!row) throw new NotFoundError("planner not found");
+  return row.space_id;
 }
 
 export async function getPlanner(db: D1Database, id: string) {
@@ -414,17 +451,18 @@ export async function getPlanner(db: D1Database, id: string) {
   return plannerOut(r, Number(cnt?.cnt ?? 0));
 }
 
-export async function createPlanner(db: D1Database, actor: Actor, input: PlannerInput & { title: string }) {
+export async function createPlanner(db: D1Database, actor: Actor, input: PlannerInput & { title: string; space_id?: string }) {
   const id = crypto.randomUUID();
   const now = Date.now();
+  const spaceId = input.space_id ?? "household";
   await db
     .prepare(
-      "INSERT INTO planners (id, title, notes, starts_at, ends_at, location, status, created_by, updated_by, created_at, updated_at) " +
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?9)",
+      "INSERT INTO planners (id, space_id, title, notes, starts_at, ends_at, location, status, created_by, updated_by, created_at, updated_at) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10)",
     )
-    .bind(id, input.title, input.notes ?? null, input.starts_at ?? null, input.ends_at ?? null, input.location ?? null, input.status ?? "proposed", actor.id, now)
+    .bind(id, spaceId, input.title, input.notes ?? null, input.starts_at ?? null, input.ends_at ?? null, input.location ?? null, input.status ?? "proposed", actor.id, now)
     .run();
-  await audit(db, actor, "planner.create", "planner", id, 'Created plan "' + input.title + '"');
+  await audit(db, actor, "planner.create", "planner", id, 'Created plan "' + input.title + '"', { space_id: spaceId });
   return getPlanner(db, id);
 }
 
@@ -476,6 +514,7 @@ export async function deletePlanner(db: D1Database, actor: Actor, id: string, ex
 
 interface TrackerRow {
   id: string;
+  space_id: string;
   name: string;
   unit: string | null;
   target: number | null;
@@ -496,18 +535,30 @@ interface EntryRow {
 const trackerOut = (r: TrackerRow) => ({ ...r, created_at: iso(r.created_at), updated_at: iso(r.updated_at) });
 const entryOut = (r: EntryRow) => ({ ...r, recorded_at: iso(r.recorded_at) });
 
-export async function getTrackers(db: D1Database) {
-  const rows = await db.prepare("SELECT * FROM trackers ORDER BY created_at ASC LIMIT 500").all<TrackerRow>();
+export async function getTrackers(db: D1Database, filter?: SpaceFilter) {
+  const allowedSet = filter?.allowedSpaceIds ? new Set(filter.allowedSpaceIds) : null;
+  if (allowedSet && allowedSet.size === 0) return [];
+  const rows = filter?.spaceId
+    ? await db.prepare("SELECT * FROM trackers WHERE space_id = ?1 ORDER BY created_at ASC LIMIT 500").bind(filter.spaceId).all<TrackerRow>()
+    : await db.prepare("SELECT * FROM trackers ORDER BY created_at ASC LIMIT 500").all<TrackerRow>();
   const stats = await db
     .prepare(
       "SELECT tracker_id, COUNT(*) AS n, COALESCE(SUM(value), 0) AS total, MAX(recorded_at) AS last_at FROM tracker_entries GROUP BY tracker_id",
     )
     .all<{ tracker_id: string; n: number; total: number; last_at: number | null }>();
   const byId = new Map((stats.results ?? []).map((s) => [s.tracker_id, s]));
-  return (rows.results ?? []).map((t) => {
-    const s = byId.get(t.id);
-    return { ...trackerOut(t), entry_count: s?.n ?? 0, total: s?.total ?? 0, last_recorded_at: iso(s?.last_at ?? null) };
-  });
+  return (rows.results ?? [])
+    .filter((t) => !allowedSet || allowedSet.has(t.space_id))
+    .map((t) => {
+      const s = byId.get(t.id);
+      return { ...trackerOut(t), entry_count: s?.n ?? 0, total: s?.total ?? 0, last_recorded_at: iso(s?.last_at ?? null) };
+    });
+}
+
+export async function getTrackerSpaceId(db: D1Database, id: string): Promise<string> {
+  const row = await db.prepare("SELECT space_id FROM trackers WHERE id = ?1").bind(id).first<{ space_id: string }>();
+  if (!row) throw new NotFoundError("tracker not found");
+  return row.space_id;
 }
 
 export async function getTracker(db: D1Database, id: string) {
@@ -530,14 +581,15 @@ async function requireTracker(db: D1Database, id: string) {
   return t;
 }
 
-export async function createTracker(db: D1Database, actor: Actor, input: { name: string; unit?: string; target?: number }) {
+export async function createTracker(db: D1Database, actor: Actor, input: { name: string; space_id?: string; unit?: string; target?: number }) {
   const id = crypto.randomUUID();
   const now = Date.now();
+  const spaceId = input.space_id ?? "household";
   await db
-    .prepare("INSERT INTO trackers (id, name, unit, target, created_by, updated_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?6)")
-    .bind(id, input.name, input.unit ?? null, input.target ?? null, actor.id, now)
+    .prepare("INSERT INTO trackers (id, space_id, name, unit, target, created_by, updated_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?7)")
+    .bind(id, spaceId, input.name, input.unit ?? null, input.target ?? null, actor.id, now)
     .run();
-  await audit(db, actor, "tracker.create", "tracker", id, 'Created tracker "' + input.name + '"');
+  await audit(db, actor, "tracker.create", "tracker", id, 'Created tracker "' + input.name + '"', { space_id: spaceId });
   return getTracker(db, id);
 }
 
@@ -695,6 +747,19 @@ export async function addComment(
     body,
     created_at: now,
   });
+}
+
+export async function getCommentAuthorId(
+  db: D1Database,
+  entityType: CommentEntityType,
+  entityId: string,
+  commentId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare("SELECT author_id FROM item_comments WHERE id = ?1 AND entity_type = ?2 AND entity_id = ?3")
+    .bind(commentId, entityType, entityId)
+    .first<{ author_id: string }>();
+  return row ? row.author_id : null;
 }
 
 export async function deleteComment(

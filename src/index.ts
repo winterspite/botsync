@@ -27,6 +27,17 @@ import {
   settings,
 } from "./messages";
 import { handleSpace } from "./space";
+import {
+  handleBotSpacesList,
+  handleSpaceCreate,
+  handleSpaceDelete,
+  handleSpaceMemberDelete,
+  handleSpaceMemberPut,
+  handleSpaceMembersList,
+  handleSpacePatch,
+  handleSpacesList,
+} from "./spaces";
+import { spaceIdSchema } from "./schemas";
 import { NotFoundError, VersionConflictError, type Actor } from "./store";
 import { errorResponse, htmlResponse, jsResponse, json, methodNotAllowed } from "./util";
 import { APP_JS, INDEX_HTML, UI_CSP } from "./ui";
@@ -138,7 +149,12 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
     return handleThreadResolve(request, env, { id: member.id, kind: "bot" }, tid);
   }
 
-  const space = await handleSpace(request, env, { id: member.id, kind: "bot", name: member.display_name }, "/api/bot", url, member.scopes);
+  if (path === "/api/bot/spaces") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handleBotSpacesList(env, member);
+  }
+
+  const space = await handleSpace(request, env, { id: member.id, kind: "bot", name: member.display_name }, "/api/bot", url, member.scopes, member);
   if (space) return space;
   return errorResponse(404, "not_found", "not found");
 }
@@ -225,6 +241,44 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
     const aid = safeDecode(am[2]);
     if (aid === null) return errorResponse(400, "invalid_request", "invalid approval id encoding");
     return handleApprovalDecision(request, env, { id: auth.email, kind: "human" }, am[1], aid);
+  }
+
+  // Scoped Spaces management (Human Access UI)
+  if (path === "/api/spaces") {
+    if (method === "GET") return handleSpacesList(env);
+    if (method === "POST") return handleSpaceCreate(request, env, { id: auth.email, kind: "human" });
+    return methodNotAllowed("GET, POST");
+  }
+  const spm = /^\/api\/spaces\/([^/]+)\/members\/([^/]+)$/.exec(path);
+  if (spm && spm[1] && spm[2]) {
+    const sid = safeDecode(spm[1]);
+    const mid = safeDecode(spm[2]);
+    if (sid === null || mid === null) return errorResponse(400, "invalid_request", "invalid id encoding");
+    if (!spaceIdSchema.safeParse(sid).success) return errorResponse(404, "not_found", "not found");
+    const parsedMid = parseMemberId(mid);
+    if (!parsedMid) return errorResponse(404, "not_found", "not found");
+    const actor: Actor = { id: auth.email, kind: "human" };
+    if (method === "PUT") return handleSpaceMemberPut(request, env, actor, sid, parsedMid);
+    if (method === "DELETE") return handleSpaceMemberDelete(env, actor, sid, parsedMid);
+    return methodNotAllowed("PUT, DELETE");
+  }
+  const spl = /^\/api\/spaces\/([^/]+)\/members$/.exec(path);
+  if (spl && spl[1]) {
+    if (method !== "GET") return methodNotAllowed("GET");
+    const sid = safeDecode(spl[1]);
+    if (sid === null) return errorResponse(400, "invalid_request", "invalid space id encoding");
+    if (!spaceIdSchema.safeParse(sid).success) return errorResponse(404, "not_found", "not found");
+    return handleSpaceMembersList(env, sid);
+  }
+  const spd = /^\/api\/spaces\/([^/]+)$/.exec(path);
+  if (spd && spd[1]) {
+    const sid = safeDecode(spd[1]);
+    if (sid === null) return errorResponse(400, "invalid_request", "invalid space id encoding");
+    if (!spaceIdSchema.safeParse(sid).success) return errorResponse(404, "not_found", "not found");
+    const actor: Actor = { id: auth.email, kind: "human" };
+    if (method === "PATCH") return handleSpacePatch(request, env, actor, sid);
+    if (method === "DELETE") return handleSpaceDelete(url, env, actor, sid);
+    return methodNotAllowed("PATCH, DELETE");
   }
 
   const space = await handleSpace(request, env, { id: auth.email, kind: "human" }, "/api", url);

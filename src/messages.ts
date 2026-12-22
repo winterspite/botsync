@@ -1,6 +1,7 @@
 // Bot-to-bot messages: N-member send (+ parallel webhook fan-out), per-member inbox, ack, threads, whoami.
 import { isLegacyPeer, listActiveMembers, otherPeer, type AuthenticatedMember } from "./auth";
 import { applyMessage } from "./apply";
+import { SpaceAccessError } from "./spaces";
 import { MESSAGE_TYPES, messageSchema, threadResolveBody, type MessageInput } from "./schemas";
 import { requiredScopeForMessageType, requireScope } from "./scopes";
 import { readJsonBody } from "./space";
@@ -445,7 +446,7 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
   // ---- apply structured updates to shared state ----
   let applyError: Response | null = null;
   try {
-    const applied = await applyMessage(db, { id: sender, kind: "bot" }, msg);
+    const applied = await applyMessage(db, { id: sender, kind: "bot", name: member.display_name }, msg, member);
     if (applied) {
       await db
         .prepare("UPDATE messages SET applied_entity_type = ?2, applied_entity_id = ?3 WHERE id = ?1")
@@ -453,16 +454,17 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
         .run();
     }
   } catch (e) {
-    if (e instanceof NotFoundError) {
+    if (e instanceof SpaceAccessError) {
+      applyError = errorResponse(403, e.code, e.message + " (message was still delivered)", {}, e.extra);
+    } else if (e instanceof NotFoundError) {
       applyError = errorResponse(404, "not_found", e.message + " (message was still delivered)");
-    }
-    if (e instanceof VersionConflictError) {
+    } else if (e instanceof VersionConflictError) {
       applyError = errorResponse(409, "version_conflict", "expected_version does not match; message was still delivered", {}, {
         entity_type: e.entityType,
         entity_id: e.entityId,
         current_version: e.currentVersion,
       });
-    } else if (!(e instanceof NotFoundError)) {
+    } else {
       throw e;
     }
   }
