@@ -26,6 +26,15 @@ import {
   handleWhoami,
   settings,
 } from "./messages";
+import { handlePolls } from "./polls";
+import { handleBotSharingRulesGet, handleSharingRuleDelete, handleSharingRulePut, handleSharingRulesList } from "./sharing-rules";
+import {
+  handlePublicSnapshotGet,
+  handleSpaceSnapshotCreate,
+  handleSpaceSnapshotRevoke,
+  handleSpaceSnapshotsList,
+  handleSpaceSnapshotSync,
+} from "./snapshots";
 import { handleSpace } from "./space";
 import {
   handleBotSpacesList,
@@ -39,7 +48,7 @@ import {
 } from "./spaces";
 import { spaceIdSchema } from "./schemas";
 import { NotFoundError, VersionConflictError, type Actor } from "./store";
-import { errorResponse, htmlResponse, jsResponse, json, methodNotAllowed } from "./util";
+import { errorResponse, htmlResponse, jsResponse, json, methodNotAllowed, UUID_RE } from "./util";
 import { APP_JS, INDEX_HTML, UI_CSP } from "./ui";
 
 function safeDecode(raw: string): string | null {
@@ -153,8 +162,19 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
     if (method !== "GET") return methodNotAllowed("GET");
     return handleBotSpacesList(env, member);
   }
+  if (/^\/api\/bot\/spaces\/[^/]+\/snapshots(\/.*)?$/.test(path)) {
+    return errorResponse(403, "forbidden", "snapshot links can only be managed by a human owner in the web UI");
+  }
+  if (path === "/api/bot/sharing-rules") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handleBotSharingRulesGet(url, env, member);
+  }
 
-  const space = await handleSpace(request, env, { id: member.id, kind: "bot", name: member.display_name }, "/api/bot", url, member.scopes, member);
+  const botActor: Actor = { id: member.id, kind: "bot", name: member.display_name };
+  const botPoll = await handlePolls(request, env, botActor, "/api/bot", url, member.scopes, member);
+  if (botPoll) return botPoll;
+
+  const space = await handleSpace(request, env, botActor, "/api/bot", url, member.scopes, member);
   if (space) return space;
   return errorResponse(404, "not_found", "not found");
 }
@@ -281,7 +301,56 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
     return methodNotAllowed("PATCH, DELETE");
   }
 
-  const space = await handleSpace(request, env, { id: auth.email, kind: "human" }, "/api", url);
+  // Per-member sharing rules (Human Access UI)
+  if (path === "/api/sharing-rules") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handleSharingRulesList(env);
+  }
+  const srm = /^\/api\/sharing-rules\/([^/]+)$/.exec(path);
+  if (srm && srm[1]) {
+    const decoded = safeDecode(srm[1]);
+    if (decoded === null) return errorResponse(400, "invalid_request", "invalid member id encoding");
+    const mid = parseMemberId(decoded);
+    if (!mid) return errorResponse(404, "not_found", "not found");
+    const actor: Actor = { id: auth.email, kind: "human" };
+    if (method === "PUT") return handleSharingRulePut(request, env, actor, mid);
+    if (method === "DELETE") return handleSharingRuleDelete(env, actor, mid);
+    return methodNotAllowed("PUT, DELETE");
+  }
+
+  // Space read-only snapshot share links (Human-only Access UI)
+  const spsSync = /^\/api\/spaces\/([^/]+)\/snapshots\/([^/]+)\/sync$/.exec(path);
+  if (spsSync && spsSync[1] && spsSync[2]) {
+    if (method !== "POST") return methodNotAllowed("POST");
+    const sid = safeDecode(spsSync[1]);
+    if (sid === null) return errorResponse(400, "invalid_request", "invalid space id encoding");
+    if (!spaceIdSchema.safeParse(sid).success || !UUID_RE.test(spsSync[2])) return errorResponse(404, "not_found", "not found");
+    return handleSpaceSnapshotSync(env, { id: auth.email, kind: "human" }, sid, spsSync[2]);
+  }
+  const spsDel = /^\/api\/spaces\/([^/]+)\/snapshots\/([^/]+)$/.exec(path);
+  if (spsDel && spsDel[1] && spsDel[2]) {
+    if (method !== "DELETE") return methodNotAllowed("DELETE");
+    const sid = safeDecode(spsDel[1]);
+    if (sid === null) return errorResponse(400, "invalid_request", "invalid space id encoding");
+    if (!spaceIdSchema.safeParse(sid).success || !UUID_RE.test(spsDel[2])) return errorResponse(404, "not_found", "not found");
+    return handleSpaceSnapshotRevoke(env, { id: auth.email, kind: "human" }, sid, spsDel[2]);
+  }
+  const spsCol = /^\/api\/spaces\/([^/]+)\/snapshots$/.exec(path);
+  if (spsCol && spsCol[1]) {
+    const sid = safeDecode(spsCol[1]);
+    if (sid === null) return errorResponse(400, "invalid_request", "invalid space id encoding");
+    if (!spaceIdSchema.safeParse(sid).success) return errorResponse(404, "not_found", "not found");
+    if (method === "GET") return handleSpaceSnapshotsList(env, sid);
+    if (method === "POST") return handleSpaceSnapshotCreate(request, env, url, { id: auth.email, kind: "human" }, sid);
+    return methodNotAllowed("GET, POST");
+  }
+
+  // Space-scoped date/option polls (Human Access UI)
+  const humanActor: Actor = { id: auth.email, kind: "human" };
+  const poll = await handlePolls(request, env, humanActor, "/api", url);
+  if (poll) return poll;
+
+  const space = await handleSpace(request, env, humanActor, "/api", url);
   if (space) return space;
   return errorResponse(404, "not_found", "not found");
 }
@@ -294,6 +363,11 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (path === "/api/health" || path === "/health") {
     if (method !== "GET" && method !== "HEAD") return methodNotAllowed("GET, HEAD");
     return healthResponse(env);
+  }
+  // Read-only frozen snapshot share links (protected by Cloudflare Access unless the owner adds a /s/* Bypass policy).
+  const snapMatch = /^\/s\/([^/]+)\/?$/.exec(path);
+  if (snapMatch && snapMatch[1]) {
+    return handlePublicSnapshotGet(request, env, snapMatch[1]);
   }
   // Everything under /api/bot/ is the token-authenticated bot API (Cloudflare Access bypass path).
   if (path === "/api/bot" || path.startsWith("/api/bot/")) return routeBot(request, env, url);

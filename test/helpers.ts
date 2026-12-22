@@ -52,6 +52,11 @@ export async function resetDb(): Promise<void> {
     env.DB.prepare("DELETE FROM peer_credentials"),
     env.DB.prepare("DELETE FROM members"),
     env.DB.prepare("DELETE FROM message_deliveries"),
+    env.DB.prepare("DELETE FROM sharing_rules"),
+    env.DB.prepare("DELETE FROM poll_votes"),
+    env.DB.prepare("DELETE FROM poll_options"),
+    env.DB.prepare("DELETE FROM polls"),
+    env.DB.prepare("DELETE FROM space_snapshots"),
     env.DB.prepare("DELETE FROM space_members"),
     env.DB.prepare("DELETE FROM spaces WHERE id != 'household'"),
     env.DB.prepare(

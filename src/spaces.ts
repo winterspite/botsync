@@ -275,23 +275,25 @@ export async function handleSpaceDelete(url: URL, env: Env, actor: Actor, spaceI
     return errorResponse(400, "cannot_delete_default_space", "the default space cannot be deleted");
   }
 
-  const [listCnt, plannerCnt, trackerCnt] = await Promise.all([
+  const [listCnt, plannerCnt, trackerCnt, pollCnt] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM lists WHERE space_id = ?1").bind(spaceId).first<{ cnt: number }>(),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM planners WHERE space_id = ?1").bind(spaceId).first<{ cnt: number }>(),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM trackers WHERE space_id = ?1").bind(spaceId).first<{ cnt: number }>(),
+    env.DB.prepare("SELECT COUNT(*) AS cnt FROM polls WHERE space_id = ?1").bind(spaceId).first<{ cnt: number }>(),
   ]);
   const lists = Number(listCnt?.cnt ?? 0);
   const planners = Number(plannerCnt?.cnt ?? 0);
   const trackers = Number(trackerCnt?.cnt ?? 0);
+  const polls = Number(pollCnt?.cnt ?? 0);
   const force = url.searchParams.get("force") === "true";
 
-  if (!force && (lists > 0 || planners > 0 || trackers > 0)) {
+  if (!force && (lists > 0 || planners > 0 || trackers > 0 || polls > 0)) {
     return errorResponse(
       409,
       "space_not_empty",
-      "space still contains lists, planners, or trackers; pass ?force=true to delete everything inside it",
+      "space still contains lists, planners, trackers, or polls; pass ?force=true to delete everything inside it",
       {},
-      { list_count: lists, planner_count: planners, tracker_count: trackers },
+      { list_count: lists, planner_count: planners, tracker_count: trackers, poll_count: polls },
     );
   }
 
@@ -307,6 +309,10 @@ export async function handleSpaceDelete(url: URL, env: Env, actor: Actor, spaceI
     env.DB.prepare("DELETE FROM planners WHERE space_id = ?1").bind(spaceId),
     env.DB.prepare("DELETE FROM tracker_entries WHERE tracker_id IN (SELECT id FROM trackers WHERE space_id = ?1)").bind(spaceId),
     env.DB.prepare("DELETE FROM trackers WHERE space_id = ?1").bind(spaceId),
+    env.DB.prepare("DELETE FROM poll_votes WHERE poll_id IN (SELECT id FROM polls WHERE space_id = ?1)").bind(spaceId),
+    env.DB.prepare("DELETE FROM poll_options WHERE poll_id IN (SELECT id FROM polls WHERE space_id = ?1)").bind(spaceId),
+    env.DB.prepare("DELETE FROM polls WHERE space_id = ?1").bind(spaceId),
+    env.DB.prepare("DELETE FROM space_snapshots WHERE space_id = ?1").bind(spaceId),
     env.DB.prepare("DELETE FROM space_members WHERE space_id = ?1").bind(spaceId),
     env.DB.prepare("DELETE FROM spaces WHERE id = ?1").bind(spaceId),
   ]);
