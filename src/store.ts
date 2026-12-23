@@ -20,11 +20,16 @@ export class VersionConflictError extends Error {
   }
 }
 
-function checkVersion(entityType: string, id: string, current: number, expected: number | undefined): void {
+/** A reference in the request (owner, parent, member, list) is not usable. Mapped to 400 invalid_request. */
+export class InvalidInputError extends Error {}
+
+const flag = (v: unknown) => (v === undefined ? 0 : 1);
+
+export function checkVersion(entityType: string, id: string, current: number, expected: number | undefined): void {
   if (expected !== undefined && expected !== current) throw new VersionConflictError(entityType, id, current);
 }
 
-export async function audit(
+export function auditStmt(
   db: D1Database,
   actor: Actor,
   action: string,
@@ -32,8 +37,8 @@ export async function audit(
   entityId: string | null,
   summary: string,
   details?: unknown,
-): Promise<void> {
-  await db
+): D1PreparedStatement {
+  return db
     .prepare(
       "INSERT INTO bot_activity (id, actor, actor_kind, action, entity_type, entity_id, summary, details, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )
@@ -47,8 +52,11 @@ export async function audit(
       summary.slice(0, 300),
       details === undefined ? null : JSON.stringify(details).slice(0, 4000),
       Date.now(),
-    )
-    .run();
+    );
+}
+
+export async function audit(...args: Parameters<typeof auditStmt>): Promise<void> {
+  await auditStmt(...args).run();
 }
 
 export interface ActivityRow {
@@ -241,11 +249,13 @@ async function requireItem(db: D1Database, listId: string, itemId: string): Prom
 }
 
 /** Bumps the parent list version, atomically enforcing expected_version when given. */
-async function bumpList(db: D1Database, id: string, actor: Actor, now: number, expectedVersion?: number) {
-  const res = await db
+export function bumpListStmt(db: D1Database, id: string, actor: Actor, now: number, expectedVersion?: number): D1PreparedStatement {
+  return db
     .prepare("UPDATE lists SET version = version + 1, updated_by = ?2, updated_at = ?3 WHERE id = ?1 AND (?4 IS NULL OR version = ?4)")
-    .bind(id, actor.id, now, expectedVersion ?? null)
-    .run();
+    .bind(id, actor.id, now, expectedVersion ?? null);
+}
+async function bumpList(db: D1Database, id: string, actor: Actor, now: number, expectedVersion?: number) {
+  const res = await bumpListStmt(db, id, actor, now, expectedVersion).run();
   if (res.meta.changes === 0) throw new VersionConflictError("list", id, (await requireList(db, id)).version);
 }
 
@@ -292,19 +302,9 @@ export async function deleteList(db: D1Database, actor: Actor, id: string, expec
   await audit(db, actor, "list.delete", "list", id, 'Deleted list "' + l.name + '"');
 }
 
-export async function addItem(
-  db: D1Database,
-  actor: Actor,
-  listId: string,
-  input: string | (ItemInput & { text: string }),
-  expectedVersion?: number,
-) {
-  await requireList(db, listId);
-  const item = typeof input === "string" ? { text: input } : input;
-  const id = crypto.randomUUID();
-  const now = Date.now();
-  await bumpList(db, listId, actor, now, expectedVersion);
-  await db
+/** Statements that append one item (row + audit entry). The caller bumps the list version. */
+export function addItemStmts(db: D1Database, actor: Actor, listId: string, id: string, item: ItemInput & { text: string }, now: number): D1PreparedStatement[] {
+  const insert = db
     .prepare(
       "INSERT INTO list_items (id, list_id, text, position, category, notes, quantity, assignee, due_date, url, created_by, updated_by, created_at, updated_at) " +
         "VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(position), 0) + 1 FROM list_items WHERE list_id = ?2), ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?11)",
@@ -321,25 +321,37 @@ export async function addItem(
       item.url ?? null,
       actor.id,
       now,
-    )
-    .run();
-  await audit(db, actor, "list.item.add", "list_item", id, 'Added "' + item.text + '"', { list_id: listId });
+    );
+  return [insert, auditStmt(db, actor, "list.item.add", "list_item", id, 'Added "' + item.text + '"', { list_id: listId })];
+}
+
+export async function addItem(
+  db: D1Database,
+  actor: Actor,
+  listId: string,
+  input: string | (ItemInput & { text: string }),
+  expectedVersion?: number,
+  id: string = crypto.randomUUID(),
+) {
+  await requireList(db, listId);
+  const item = typeof input === "string" ? { text: input } : input;
+  const now = Date.now();
+  await bumpList(db, listId, actor, now, expectedVersion);
+  await db.batch(addItemStmts(db, actor, listId, id, item, now));
   return getList(db, listId);
 }
 
-export async function patchItem(
+/** Statements that update one item (row + audit entry). The caller bumps the list version. */
+export function patchItemStmts(
   db: D1Database,
   actor: Actor,
   listId: string,
   itemId: string,
   patch: ItemInput,
-  expectedVersion?: number,
-) {
-  const before = await requireItem(db, listId, itemId);
-  const now = Date.now();
-  await bumpList(db, listId, actor, now, expectedVersion);
-  const flag = (v: unknown) => (v === undefined ? 0 : 1);
-  await db
+  beforeText: string,
+  now: number,
+): D1PreparedStatement[] {
+  const update = db
     .prepare(
       "UPDATE list_items SET " +
         "text = CASE WHEN ?3 = 1 THEN ?4 ELSE text END, " +
@@ -365,22 +377,40 @@ export async function patchItem(
       flag(patch.url), patch.url ?? null,
       actor.id,
       now,
-    )
-    .run();
+    );
   const action = patch.checked === undefined ? "list.item.update" : patch.checked ? "list.item.check" : "list.item.uncheck";
-  await audit(db, actor, action, "list_item", itemId, 'Updated "' + (patch.text ?? before.text) + '"', { list_id: listId });
+  return [update, auditStmt(db, actor, action, "list_item", itemId, 'Updated "' + (patch.text ?? beforeText) + '"', { list_id: listId })];
+}
+
+export async function patchItem(
+  db: D1Database,
+  actor: Actor,
+  listId: string,
+  itemId: string,
+  patch: ItemInput,
+  expectedVersion?: number,
+) {
+  const before = await requireItem(db, listId, itemId);
+  const now = Date.now();
+  await bumpList(db, listId, actor, now, expectedVersion);
+  await db.batch(patchItemStmts(db, actor, listId, itemId, patch, before.text, now));
   return getList(db, listId);
+}
+
+/** Statements that delete one item with its comments. The caller bumps the list version. */
+export function deleteItemStmts(db: D1Database, actor: Actor, listId: string, itemId: string, beforeText: string): D1PreparedStatement[] {
+  return [
+    db.prepare("DELETE FROM item_comments WHERE entity_type = 'list_item' AND entity_id = ?1").bind(itemId),
+    db.prepare("DELETE FROM list_items WHERE id = ?1 AND list_id = ?2").bind(itemId, listId),
+    auditStmt(db, actor, "list.item.delete", "list_item", itemId, 'Removed "' + beforeText + '"', { list_id: listId }),
+  ];
 }
 
 export async function deleteItem(db: D1Database, actor: Actor, listId: string, itemId: string, expectedVersion?: number) {
   const it = await requireItem(db, listId, itemId);
   const now = Date.now();
   await bumpList(db, listId, actor, now, expectedVersion);
-  await db.batch([
-    db.prepare("DELETE FROM item_comments WHERE entity_type = 'list_item' AND entity_id = ?1").bind(itemId),
-    db.prepare("DELETE FROM list_items WHERE id = ?1 AND list_id = ?2").bind(itemId, listId),
-  ]);
-  await audit(db, actor, "list.item.delete", "list_item", itemId, 'Removed "' + it.text + '"', { list_id: listId });
+  await db.batch(deleteItemStmts(db, actor, listId, itemId, it.text));
   return getList(db, listId);
 }
 
@@ -397,6 +427,8 @@ interface PlannerRow {
   ends_at: string | null;
   location: string | null;
   status: string;
+  owner: string | null;
+  parent_id: string | null;
   version: number;
   created_by: string;
   updated_by: string;
@@ -417,6 +449,10 @@ export interface PlannerInput {
   ends_at?: string | null;
   location?: string | null;
   status?: "proposed" | "confirmed" | "cancelled";
+  /** A member id, "both" (joint: everyone), "tbd", or null. Callers validate that the member exists. */
+  owner?: string | null;
+  /** The trip this plan belongs to. Nesting is one level deep. */
+  parent_id?: string | null;
 }
 
 export async function getPlanners(db: D1Database, filter?: SpaceFilter) {
@@ -451,28 +487,56 @@ export async function getPlanner(db: D1Database, id: string) {
   return plannerOut(r, Number(cnt?.cnt ?? 0));
 }
 
+/**
+ * Checks that a plan may be nested under parentId: same space, one level deep, never under itself.
+ * One level keeps trips simple and makes cycles impossible.
+ */
+export async function assertPlannerParent(db: D1Database, spaceId: string, parentId: string, plannerId?: string): Promise<void> {
+  if (parentId === plannerId) throw new InvalidInputError("a plan cannot be its own parent");
+  const [parent, child] = await Promise.all([
+    db.prepare("SELECT space_id, parent_id FROM planners WHERE id = ?1").bind(parentId).first<{ space_id: string; parent_id: string | null }>(),
+    plannerId ? db.prepare("SELECT 1 AS ok FROM planners WHERE parent_id = ?1 LIMIT 1").bind(plannerId).first<{ ok: number }>() : null,
+  ]);
+  if (!parent || parent.space_id !== spaceId) throw new InvalidInputError("parent_id must be a plan in the same space");
+  if (parent.parent_id !== null) throw new InvalidInputError("parent_id is already nested inside another plan");
+  if (child) throw new InvalidInputError("a plan that contains other plans cannot be nested");
+}
+
+export function createPlannerStmts(db: D1Database, actor: Actor, id: string, spaceId: string, input: PlannerInput & { title: string }, now: number): D1PreparedStatement[] {
+  const insert = db
+    .prepare(
+      "INSERT INTO planners (id, space_id, title, notes, starts_at, ends_at, location, status, created_by, updated_by, created_at, updated_at, owner, parent_id) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10, ?11, ?12)",
+    )
+    .bind(
+      id,
+      spaceId,
+      input.title,
+      input.notes ?? null,
+      input.starts_at ?? null,
+      input.ends_at ?? null,
+      input.location ?? null,
+      input.status ?? "proposed",
+      actor.id,
+      now,
+      input.owner ?? null,
+      input.parent_id ?? null,
+    );
+  return [insert, auditStmt(db, actor, "planner.create", "planner", id, 'Created plan "' + input.title + '"', { space_id: spaceId })];
+}
+
 export async function createPlanner(db: D1Database, actor: Actor, input: PlannerInput & { title: string; space_id?: string }) {
   const id = crypto.randomUUID();
-  const now = Date.now();
   const spaceId = input.space_id ?? "household";
-  await db
-    .prepare(
-      "INSERT INTO planners (id, space_id, title, notes, starts_at, ends_at, location, status, created_by, updated_by, created_at, updated_at) " +
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10)",
-    )
-    .bind(id, spaceId, input.title, input.notes ?? null, input.starts_at ?? null, input.ends_at ?? null, input.location ?? null, input.status ?? "proposed", actor.id, now)
-    .run();
-  await audit(db, actor, "planner.create", "planner", id, 'Created plan "' + input.title + '"', { space_id: spaceId });
+  if (input.parent_id) await assertPlannerParent(db, spaceId, input.parent_id);
+  await db.batch(createPlannerStmts(db, actor, id, spaceId, input, Date.now()));
   return getPlanner(db, id);
 }
 
-export async function patchPlanner(db: D1Database, actor: Actor, id: string, input: PlannerInput, expectedVersion?: number) {
-  const before = await getPlanner(db, id);
-  checkVersion("planner", id, before.version, expectedVersion);
-  const now = Date.now();
+/** Updates one plan. Pass version to update only when the stored version still matches. */
+export function patchPlannerStmt(db: D1Database, actor: Actor, id: string, input: PlannerInput, now: number, version: number | null): D1PreparedStatement {
   // Each field has a "set" flag so explicit null clears nullable fields while omitted fields stay unchanged.
-  const flag = (v: unknown) => (v === undefined ? 0 : 1);
-  const pres = await db
+  return db
     .prepare(
       "UPDATE planners SET title = CASE WHEN ?2 = 1 THEN ?3 ELSE title END, " +
         "notes = CASE WHEN ?4 = 1 THEN ?5 ELSE notes END, " +
@@ -480,7 +544,9 @@ export async function patchPlanner(db: D1Database, actor: Actor, id: string, inp
         "ends_at = CASE WHEN ?8 = 1 THEN ?9 ELSE ends_at END, " +
         "location = CASE WHEN ?10 = 1 THEN ?11 ELSE location END, " +
         "status = CASE WHEN ?12 = 1 THEN ?13 ELSE status END, " +
-        "version = version + 1, updated_by = ?14, updated_at = ?15 WHERE id = ?1 AND version = ?16",
+        "owner = CASE WHEN ?14 = 1 THEN ?15 ELSE owner END, " +
+        "parent_id = CASE WHEN ?16 = 1 THEN ?17 ELSE parent_id END, " +
+        "version = version + 1, updated_by = ?18, updated_at = ?19 WHERE id = ?1 AND (?20 IS NULL OR version = ?20)",
     )
     .bind(
       id,
@@ -490,22 +556,35 @@ export async function patchPlanner(db: D1Database, actor: Actor, id: string, inp
       flag(input.ends_at), input.ends_at ?? null,
       flag(input.location), input.location ?? null,
       flag(input.status), input.status ?? null,
-      actor.id, now, before.version,
-    )
-    .run();
+      flag(input.owner), input.owner ?? null,
+      flag(input.parent_id), input.parent_id ?? null,
+      actor.id, now, version,
+    );
+}
+
+export async function patchPlanner(db: D1Database, actor: Actor, id: string, input: PlannerInput, expectedVersion?: number) {
+  const before = await getPlanner(db, id);
+  checkVersion("planner", id, before.version, expectedVersion);
+  if (input.parent_id) await assertPlannerParent(db, before.space_id, input.parent_id, id);
+  const pres = await patchPlannerStmt(db, actor, id, input, Date.now(), before.version).run();
   if (pres.meta.changes === 0) throw new VersionConflictError("planner", id, (await getPlanner(db, id)).version);
   await audit(db, actor, "planner.update", "planner", id, "Updated plan", input);
   return getPlanner(db, id);
 }
 
+/** Deletes a plan with its comments. Plans nested inside it are kept and un-nested (ON DELETE SET NULL). */
+export function deletePlannerStmts(db: D1Database, actor: Actor, id: string, title: string): D1PreparedStatement[] {
+  return [
+    db.prepare("DELETE FROM item_comments WHERE entity_type = 'planner' AND entity_id = ?1").bind(id),
+    db.prepare("DELETE FROM planners WHERE id = ?1").bind(id),
+    auditStmt(db, actor, "planner.delete", "planner", id, 'Deleted plan "' + title + '"'),
+  ];
+}
+
 export async function deletePlanner(db: D1Database, actor: Actor, id: string, expectedVersion?: number) {
   const p = await getPlanner(db, id);
   checkVersion("planner", id, p.version, expectedVersion);
-  await db.batch([
-    db.prepare("DELETE FROM item_comments WHERE entity_type = 'planner' AND entity_id = ?1").bind(id),
-    db.prepare("DELETE FROM planners WHERE id = ?1").bind(id),
-  ]);
-  await audit(db, actor, "planner.delete", "planner", id, 'Deleted plan "' + p.title + '"');
+  await db.batch(deletePlannerStmts(db, actor, id, p.title));
 }
 
 // ---------------------------------------------------------------------------
@@ -602,7 +681,6 @@ export async function patchTracker(
 ) {
   const before = await requireTracker(db, id);
   checkVersion("tracker", id, before.version, expectedVersion);
-  const flag = (v: unknown) => (v === undefined ? 0 : 1);
   const tres = await db
     .prepare(
       "UPDATE trackers SET name = CASE WHEN ?2 = 1 THEN ?3 ELSE name END, unit = CASE WHEN ?4 = 1 THEN ?5 ELSE unit END, " +

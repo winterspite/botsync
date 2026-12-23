@@ -24,6 +24,8 @@ interface Env {
   ACCESS_TEAM_DOMAIN?: string;
   /** AUD tag of the Access application protecting the UI. */
   ACCESS_AUD?: string;
+  /** IANA time zone for Day/Eve availability and "today" when a caller passes no tz (default: UTC). */
+  ROOM_TIMEZONE?: string;
   MAX_SKEW_SECONDS?: string;
   RATE_LIMIT_PER_MINUTE?: string;
   WEBHOOK_TIMEOUT_MS?: string;

@@ -11,6 +11,8 @@ import {
   spaceExists,
   type SpaceRole,
 } from "./spaces";
+import { withConflicts } from "./calendar";
+import { assertOwner } from "./household";
 import * as store from "./store";
 import type { Actor, SpaceFilter } from "./store";
 import { errorResponse, json, methodNotAllowed, parseLimit, readBodyLimited, UUID_RE } from "./util";
@@ -81,7 +83,7 @@ function expectedVersionFromQuery(url: URL): { ok: true; value: number | undefin
 }
 
 /** Resolves optional ?space_id= query filter + bot member space isolation for collection GET endpoints. */
-async function resolveCollectionFilter(
+export async function resolveCollectionFilter(
   db: D1Database,
   url: URL,
   member: AuthenticatedMember | undefined,
@@ -111,32 +113,35 @@ async function resolveCollectionFilter(
 }
 
 /** Validates target space exists and bot member has required role (edit) when creating a resource. */
-async function checkCreateInSpace(
+export async function checkCreateInSpace(
   db: D1Database,
   member: AuthenticatedMember | undefined,
   requestedSpaceId: string | undefined,
+  role: SpaceRole = "edit",
 ): Promise<{ ok: true; spaceId: string } | { ok: false; response: Response }> {
   const spaceId = requestedSpaceId ?? DEFAULT_SPACE_ID;
   if (!(await spaceExists(db, spaceId))) {
     return { ok: false, response: errorResponse(404, "not_found", "space not found") };
   }
-  const denied = await requireSpaceRole(db, member, spaceId, "edit");
+  const denied = await requireSpaceRole(db, member, spaceId, role);
   if (denied) return { ok: false, response: denied };
   return { ok: true, spaceId };
 }
 
-function requiredRoleForPlannerPatch(patch: {
+export function requiredRoleForPlannerPatch(patch: {
   title?: unknown;
   starts_at?: unknown;
   ends_at?: unknown;
   location?: unknown;
+  parent_id?: unknown;
 }): SpaceRole {
-  // 'use' role can RSVP (status) and update notes; renaming/rescheduling requires 'edit'.
+  // 'use' role can RSVP (status), claim or assign (owner), and update notes; renaming, rescheduling, and nesting require 'edit'.
   if (
     patch.title !== undefined ||
     patch.starts_at !== undefined ||
     patch.ends_at !== undefined ||
-    patch.location !== undefined
+    patch.location !== undefined ||
+    patch.parent_id !== undefined
   ) {
     return "edit";
   }
@@ -267,7 +272,8 @@ export async function handleSpace(
         const b = await readJsonBody(request, itemCreateBody);
         if (!b.ok) return b.response;
         const { expected_version, ...item } = b.value;
-        return json(201, { list: await store.addItem(db, actor, id, item, expected_version) });
+        const itemId = crypto.randomUUID();
+        return json(201, { list: await store.addItem(db, actor, id, item, expected_version, itemId), item_id: itemId });
       }
       if (seg.length === 4 && isId(seg[3])) {
         const itemId = seg[3];
@@ -349,7 +355,7 @@ export async function handleSpace(
         if (denied) return denied;
         const cf = await resolveCollectionFilter(db, url, member);
         if (!cf.ok) return cf.response;
-        return json(200, { planners: await store.getPlanners(db, cf.filter) });
+        return json(200, { planners: await withConflicts(env, await store.getPlanners(db, cf.filter), member) });
       }
       if (method === "POST") {
         const denied = requireScope(scopes, "planners:write");
@@ -358,7 +364,9 @@ export async function handleSpace(
         if (!b.ok) return b.response;
         const sc = await checkCreateInSpace(db, member, b.value.space_id);
         if (!sc.ok) return sc.response;
-        return json(201, { planner: await store.createPlanner(db, actor, { ...b.value, space_id: sc.spaceId }) });
+        await assertOwner(env, "owner", b.value.owner);
+        const created = await store.createPlanner(db, actor, { ...b.value, space_id: sc.spaceId });
+        return json(201, { planner: (await withConflicts(env, [created], member))[0] });
       }
       return methodNotAllowed("GET, POST");
     }
@@ -371,7 +379,7 @@ export async function handleSpace(
         const spaceId = await store.getPlannerSpaceId(db, id);
         const sDenied = await requireSpaceRole(db, member, spaceId, "view");
         if (sDenied) return sDenied;
-        return json(200, { planner: await store.getPlanner(db, id) });
+        return json(200, { planner: (await withConflicts(env, [await store.getPlanner(db, id)], member))[0] });
       }
       if (method === "PATCH") {
         const denied = requireScope(scopes, "planners:write");
@@ -383,7 +391,9 @@ export async function handleSpace(
         const reqRole = requiredRoleForPlannerPatch(patch);
         const sDenied = await requireSpaceRole(db, member, spaceId, reqRole);
         if (sDenied) return sDenied;
-        return json(200, { planner: await store.patchPlanner(db, actor, id, patch, expected_version) });
+        if (patch.owner) await assertOwner(env, "owner", patch.owner, (await store.getPlanner(db, id)).owner);
+        const updated = await store.patchPlanner(db, actor, id, patch, expected_version);
+        return json(200, { planner: (await withConflicts(env, [updated], member))[0] });
       }
       if (method === "DELETE") {
         const denied = requireScope(scopes, "planners:write");

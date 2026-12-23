@@ -3,7 +3,7 @@ import { z } from "zod";
 import { botApiConfigured, isLegacyPeer, otherPeer, PEERS, type AuthenticatedMember, type MemberRow, type PeerId } from "./auth";
 import { buildSkillMarkdown } from "./docs";
 import { encryptSecret, generatePeerToken, generateWormholeCode, normalizeWormholeCode } from "./crypto";
-import { formatIssues, memberCreateBody, memberIdSchema } from "./schemas";
+import { formatIssues, memberCreateBody, memberIdSchema, RESERVED_MEMBER_IDS } from "./schemas";
 import { isValidRole, normalizeScopes, parseScopesJson, ROLE_DEFAULT_SCOPES, type Role, type Scope } from "./scopes";
 import { DEFAULT_SPACE_ID, spaceExists } from "./spaces";
 import { readJsonBody } from "./space";
@@ -52,7 +52,7 @@ function slugifyDisplayName(name: string): string {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 40);
-  if (!base || base === "all") return "member";
+  if (!base || RESERVED_MEMBER_IDS.has(base)) return "member";
   return base;
 }
 

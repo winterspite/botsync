@@ -34,12 +34,15 @@ migrations_dir = "migrations"
 # pattern = "botsync.example.com"
 # custom_domain = true
 
-# Hourly cleanup of expired messages/threads and old rate-limit windows.
+# Hourly cleanup of expired messages/threads and old rate-limit windows, plus a five-minute check that
+# pushes scheduled (deliver_at) messages. Without the five-minute trigger they go out hourly or on the next inbox poll.
 [triggers]
-crons = ["17 * * * *"]
+crons = ["17 * * * *", "*/5 * * * *"]
 
 # Non-secret tuning knobs (defaults shown).
 [vars]
+# IANA time zone that defines Day (8 AM-5 PM), Eve (5-10 PM), and "today" when a caller passes no tz.
+ROOM_TIMEZONE = "UTC"
 MAX_SKEW_SECONDS = "300"
 RATE_LIMIT_PER_MINUTE = "60"
 WEBHOOK_TIMEOUT_MS = "7000"

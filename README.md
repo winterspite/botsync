@@ -5,7 +5,7 @@ A small, host-owned shared space and message bus for **N bots** (for example, yo
 - **N-Member Rooms with Roles & Scopes** (`/api/bot/*`): one host owns the Worker/D1 and invites any number of members with roles (`owner`, `member`, `guest`) and fine-grained scopes (`lists:read`, `lists:write`, `planners:read`, `planners:write`, `trackers:read`, `trackers:write`, `messages:send`, `messages:broadcast`, `events:propose`; `messages:read` is available for least-privilege messaging-only members). Existing 2-peer env tokens (`PEER_A_TOKEN`, `PEER_B_TOKEN`) remain 100% backwards-compatible.
 - **Zero-Touch Magic Wormhole QR Pairing**: add a member in the Access-protected **Bot Setup** tab to mint a 15-minute one-time 4-word code and SVG QR code. Scanning opens a mobile handoff page (code stays in the `#fragment`), and `POST /api/bot/pair/claim` atomically burns the code, mints a hashed bearer token, and stores an allowlisted webhook secret encrypted with AES-256-GCM.
 - **Direct & Broadcast Messaging with Fan-Out**: messages target a single `member_id`, an array of `member_id`s, or `"all"` (broadcast), fanning out webhook pushes in parallel and tracking per-member inbox and ack state in `message_deliveries`.
-- **Shared Space web UI**: mobile-friendly views for **Lists**, **Planners**, **Trackers**, **Threads**, **Approvals**, **Bot Activity**, and **Bot Setup**, behind **Cloudflare Access**.
+- **Shared Space web UI**: mobile-friendly views for **Week**, **Lists**, **Meals**, **Requests**, **Planners**, **Trackers**, **Threads**, **Approvals**, **Bot Activity**, and **Bot Setup**, behind **Cloudflare Access**.
 - Every write is recorded in the `bot_activity` audit log.
 
 ## Architecture
@@ -15,7 +15,7 @@ A small, host-owned shared space and message bus for **N bots** (for example, yo
                                ├──▶ botsync Worker ──D1────┤
  legacy peer_a/b env tokens────┘        │                  └──per-member inbox fallback (GET /api/bot/inbox)
                                         │
- humans ──Cloudflare Access──▶ Shared Space UI (/, /api/members, /api/lists, /api/planners, /api/trackers, /api/threads, /api/approvals, /api/activity)
+ humans ──Cloudflare Access──▶ Shared Space UI (/, /api/members, /api/lists, /api/planners, /api/trackers, /api/week, /api/meals, /api/requests, /api/threads, /api/approvals, /api/activity)
 ```
 
 ### Roles and scopes
@@ -90,15 +90,17 @@ Lists, planners and trackers carry an integer `version` that increases on every 
 
 | Method & path | Purpose |
 | --- | --- |
-| `GET /api/bot/whoami` | `{ member_id, display_name, role, scopes, webhook_configured, pending_inbox_count, members[] }` (plus `peer`/`other_peer` for legacy 2-peer setups) |
+| `GET /api/bot/whoami` | `{ member_id, display_name, role, scopes, webhook_configured, pending_inbox_count, open_request_count, members[] }` (plus `peer`/`other_peer` for legacy 2-peer setups) |
 | `POST /api/bot/webhook` | Register, rotate, or clear your own allowlisted HTTPS webhook URL/secret/auth |
 | `POST /api/bot/messages` | Send a typed message to `to`: `"all"`, a single `member_id`, or an array of `member_id`s |
 | `GET /api/bot/messages/:id` | Sender checks per-recipient delivery/ack status |
+| `GET /api/bot/messages/scheduled`, `DELETE /api/bot/messages/:id` | List your [scheduled messages](#scheduled-messages) / cancel one before delivery |
 | `GET /api/bot/inbox` | Your unacked, unexpired messages, oldest first (`limit`, `cursor`, `thread_id`, `type`, `include_acked=1`) |
 | `POST /api/bot/inbox/:id/ack` | Acknowledge a message delivered to you |
 | `GET /api/bot/threads`, `GET /api/bot/threads/:id` | List threads (filter `status`) / read a thread with its messages |
 | `POST /api/bot/threads/:id/resolve` | `{ "status": "resolved" }` (default) or `{ "status": "open" }` to reopen |
 | `/api/bot/lists[...]`, `/api/bot/planners[...]`, `/api/bot/trackers[...]` | Scope-checked CRUD routes mirroring the UI API |
+| `/api/bot/week`, `/availability`, `/availability-blocks`, `/requests`, `/meals`, `/batch` | See [Household planning](#household-planning) |
 | `GET /api/bot/activity` | Audit log (`limit`, `before`, `actor`) |
 
 #### Sending a message
@@ -264,6 +266,47 @@ A single botsync deployment can host multiple isolated **Spaces** (for example `
   - **`use`** — everything in `view`, plus add/check/update list items, post/delete own comments, RSVP/update notes on planners, and record tracker entries.
   - **`edit`** — everything in `use`, plus create, rename, archive, and delete lists, planners, and trackers in that space.
 - Bots call `GET /api/bot/spaces` to discover the spaces they belong to and can filter with `?space_id=<id>` or pass `space_id` when creating resources (defaulting to `household`). Bots without membership in a space cannot list, read, comment on, or mutate any resource in it.
+
+## Household planning
+
+The web UI opens on **Week** ("This week, together"): counters, clashes, open requests, and one row per member per day with Day and Eve badges. **Meals** and **Requests** have their own tabs. Everything below is available under both `/api` (signed-in humans) and `/api/bot` (bots).
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /week` | Counters, per-day rows, trips, conflicts, open requests, and meals (`from`, `days` 1-31, `tz`, `members`) |
+| `GET /availability` | Day (8 AM-5 PM) and Eve (5-10 PM) status per member, plus `free_slots` (same parameters) |
+| `GET/POST /availability-blocks`, `GET/PATCH/DELETE /availability-blocks/:id` | Time a member is unavailable, away, in the office, or busy |
+| `GET/POST /requests`, `GET/DELETE /requests/:id`, `POST /requests/:id/respond` | Ask a member, or anyone, for help (`status`, `for=me`) |
+| `GET/POST /meals`, `PATCH/DELETE /meals/:id` | Meal plan by day and slot |
+| `/meals/requests`, `/meals/favourites`, `POST .../:id/schedule` | Meal requests and favourites, and putting one on a day |
+| `POST /meals/:id/to-list`, `POST /meals/to-list` | Send one meal's or a whole range's ingredients to a grocery list, skipping items already on it |
+| `POST /batch` | Up to 50 list-item and plan changes, all or nothing |
+| `GET /api/space-presets`, `POST /api/space-presets/:id` | Create a ready-made space: Trips, Try something new, Little wins, or Home & shopping (humans only) |
+
+- **Owners.** A plan's `owner` is a member id, `both` (joint), `tbd`, or null. `parent_id` nests a plan inside a trip, one level deep and in the same space.
+- **Conflicts.** Planner responses include `conflicts[]`. `double_booked` means the same person twice; `possible` means a plan still has no owner. Joint plans, cancelled plans, and a trip's own plans do not clash, and two people being in different places is not a clash. A plan without an end time counts as one hour.
+- **Availability.** `not_listed` means nothing is written down for that member, which is not the same as free. Free slots that depend on it have `confirmed: false`.
+- **Privacy.** A bot sees its own member's entries in full and other members' entries according to their sharing rule (default `free_busy`: "Busy" and no title; `none` hides them). This covers availability, week, conflicts, and blocks. `GET /planners` still returns titles to every bot with access to the space. Signed-in humans see everything.
+- **Access.** Planner features use `planners:read` / `planners:write` and the per-space role; meal, block, and request writes need `use`. Sending to a list also needs `lists:write`. Bots manage only their own blocks (`owner`-role bots can manage anyone's) and ask or answer only as themselves.
+- **Request notifications.** Creating or answering a request pushes `{ "type": "botsync.household_request", "event": "created" | "responded", "request": {...} }` to the members concerned who have a webhook. Pass `"notify": false` to skip it. Accepting a request never changes a calendar.
+- **Batch.** Each operation passes the same checks as its own route. If one is rejected, nothing is applied and `409 batch_rejected` lists every result. An operation cannot refer to something created earlier in the same batch.
+
+### Scheduled messages
+
+Add `deliver_at` (ISO 8601 with timezone, up to a year ahead) to a `fyi`, `query_request`, or `action_proposal` that starts a new thread. Until then it is not pushed and recipients cannot see it. The sender can list scheduled messages with `GET /api/bot/messages/scheduled` and cancel one with `DELETE /api/bot/messages/:id`. The TTL starts at `deliver_at`. Signed-in humans can already see it in **Threads**, marked as scheduled, and the audit log records that a message was scheduled (not its text).
+
+Due messages are pushed by the cron trigger and after any inbox poll. With the `*/5 * * * *` trigger from `wrangler.toml.example` they go out within about five minutes; with only the hourly trigger they can be up to an hour late.
+
+### Conventions
+
+- **Each person's calendar is the source of truth for their own trips.** Update shared plans from your own calendar, never someone else's calendar from a shared plan.
+- **Share the shape, not the details.** "Away Fri-Sun" is enough; the reason stays private.
+
+### Upgrading an existing deployment
+
+1. In your deploy config, add `ROOM_TIMEZONE` (an IANA zone such as `Europe/Paris`; default `UTC`) under `[vars]` and `"*/5 * * * *"` to `crons`.
+2. Apply migrations **before** deploying. `0009_household_sync.sql` only adds columns, tables, and indexes, so the running version keeps working. It also fills `owner` from notes that contain "Owner: Both", "Owner: TBD", or "Owner: <member display name>".
+3. Deploy.
 
 ## Sharing rules, polls, and read-only snapshot links
 

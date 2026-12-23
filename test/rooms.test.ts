@@ -1,3 +1,4 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PEER_A_TOKEN, PEER_B_TOKEN } from "./fixtures";
@@ -33,7 +34,7 @@ async function fetchWithEnv(method: string, path: string, opts: { token?: string
     body = JSON.stringify(opts.body);
     headers["Content-Type"] = "application/json";
   }
-  return worker.fetch(new Request("https://botsync.example.test" + path, { method, headers, body }), envWith(envOverrides));
+  return worker.fetch(new Request("https://botsync.example.test" + path, { method, headers, body }), envWith(envOverrides), createExecutionContext());
 }
 
 async function createAndPairMember(

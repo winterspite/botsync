@@ -1,3 +1,4 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { HOOK_B, HOOK_SECRET_B, PEER_A_TOKEN, PEER_B_TOKEN } from "./fixtures";
@@ -29,6 +30,7 @@ async function sendWith(overrides: Record<string, unknown>) {
       body: JSON.stringify(msg("fyi", { text: "hello" })),
     }),
     e,
+    createExecutionContext(),
   );
   return { res, text: await res.text() };
 }
@@ -109,6 +111,7 @@ describe("webhook auth modes", () => {
         body: JSON.stringify(msg("fyi", { text: "to a" })),
       }),
       e,
+      createExecutionContext(),
     );
     expect(calls[0]!.headers.get("Authorization")).toMatch(/^Bearer /);
     expect(calls[0]!.headers.has("X-Botsync-Signature")).toBe(false);

@@ -117,7 +117,7 @@ async function eventProposer(db: D1Database, plannerId: string): Promise<string 
 }
 
 const PENDING_ACTIONS_WHERE =
-  "m.type = 'action_proposal' AND m.expires_at > ?1 AND NOT EXISTS " +
+  "m.type = 'action_proposal' AND m.expires_at > ?1 AND (m.deliver_at IS NULL OR m.deliver_at <= ?1) AND NOT EXISTS " +
   "(SELECT 1 FROM owner_decisions d WHERE d.kind = 'action_proposal' AND d.subject_id = m.id)";
 
 export async function handleApprovalsList(url: URL, env: Env): Promise<Response> {
@@ -168,8 +168,8 @@ async function decideActionProposal(env: Env, actor: Actor, id: string, decision
   const db = env.DB;
   const now = Date.now();
   const m = await db
-    .prepare("SELECT id, sender, recipient, payload, thread_id, created_at, expires_at FROM messages WHERE id = ?1 AND type = 'action_proposal'")
-    .bind(id)
+    .prepare("SELECT id, sender, recipient, payload, thread_id, created_at, expires_at FROM messages WHERE id = ?1 AND type = 'action_proposal' AND (deliver_at IS NULL OR deliver_at <= ?2)")
+    .bind(id, now)
     .first<ProposalMessageRow>();
   if (!m || m.expires_at <= now) return errorResponse(404, "not_found", "approval not found");
 
