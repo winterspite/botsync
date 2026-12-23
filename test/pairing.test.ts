@@ -1,3 +1,4 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { PEER_A_TOKEN, PEER_B_TOKEN } from "./fixtures";
@@ -42,6 +43,7 @@ async function claim(body: Record<string, unknown>, envOverrides: Record<string,
       body: JSON.stringify(body),
     }),
     envWith({ BOTSYNC_MASTER_KEY: TEST_MASTER_KEY_HEX, ...envOverrides }),
+    createExecutionContext(),
   );
 }
 
@@ -169,6 +171,7 @@ describe("wormhole pairing end-to-end", () => {
         headers: { Authorization: "Bearer " + claimed.token },
       }),
       noEnv,
+      createExecutionContext(),
     );
     expect(whoRes.status).toBe(200);
     expect(await whoRes.json()).toMatchObject({ peer: "peer_b", other_peer: "peer_a", webhook_configured: true });
@@ -181,6 +184,7 @@ describe("wormhole pairing end-to-end", () => {
         body: JSON.stringify(msg("fyi", { text: "paired push" })),
       }),
       envWith({ BOTSYNC_MASTER_KEY: TEST_MASTER_KEY_HEX }),
+      createExecutionContext(),
     );
     expect(sendRes.status).toBe(201);
     expect(calls).toHaveLength(1);
@@ -215,6 +219,7 @@ describe("wormhole pairing end-to-end", () => {
         headers: { Authorization: "Bearer " + claimed.token },
       }),
       noEnv,
+      createExecutionContext(),
     );
     expect(afterRev.status).toBe(503); // no active credentials left when env is unset
 
@@ -294,6 +299,7 @@ describe("wormhole pairing end-to-end", () => {
         body: JSON.stringify({ webhook_url: "https://evil.example.com/h", webhook_secret: "s", webhook_auth: "bearer" }),
       }),
       envWith({ BOTSYNC_MASTER_KEY: TEST_MASTER_KEY_HEX }),
+      createExecutionContext(),
     );
     expect(bad.status).toBe(400);
 
@@ -309,6 +315,7 @@ describe("wormhole pairing end-to-end", () => {
         }),
       }),
       envWith({ BOTSYNC_MASTER_KEY: TEST_MASTER_KEY_HEX }),
+      createExecutionContext(),
     );
     expect(ok.status).toBe(200);
     expect(await ok.json()).toEqual({ member_id: "peer_b", peer: "peer_b", webhook_configured: true, webhook_auth: "stripe" });
@@ -321,6 +328,7 @@ describe("wormhole pairing end-to-end", () => {
         body: JSON.stringify({ webhook_url: null }),
       }),
       envWith({ BOTSYNC_MASTER_KEY: TEST_MASTER_KEY_HEX }),
+      createExecutionContext(),
     );
     expect(clr.status).toBe(200);
     expect(await clr.json()).toEqual({ member_id: "peer_b", peer: "peer_b", webhook_configured: false, webhook_auth: null });

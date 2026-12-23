@@ -125,6 +125,21 @@ export async function listActiveMembers(env: Env): Promise<AuthenticatedMember[]
 }
 
 /**
+ * Everyone in the room: active D1 members (including invited members that have not paired yet) plus
+ * env-backed peers. Use this for people-facing features such as planner owners and availability rows;
+ * use listActiveMembers for anything that delivers messages.
+ */
+export async function listRoomMembers(env: Env): Promise<AuthenticatedMember[]> {
+  const envOk = botApiConfigured(env);
+  const rows = await env.DB.prepare("SELECT * FROM members WHERE revoked_at IS NULL ORDER BY created_at ASC, id ASC").all<MemberRow>();
+  const out = (rows.results ?? []).map((r) => rowToMember(r, !r.token_hash && envOk && isLegacyPeer(r.id) ? "env" : "paired"));
+  if (envOk) {
+    for (const p of PEERS) if (!out.some((m) => m.id === p)) out.push(envMember(p));
+  }
+  return out;
+}
+
+/**
  * Derives the authenticated member strictly from which configured token matched.
  * Checks active D1 members (constant-time SHA-256 hash comparison) first,
  * then falls back to env vars (PEER_A_TOKEN, PEER_B_TOKEN, *_NEXT) for backwards compatibility.

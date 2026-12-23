@@ -6,7 +6,9 @@ import { MESSAGE_TYPES, messageSchema, threadResolveBody, type MessageInput } fr
 import { requiredScopeForMessageType, requireScope } from "./scopes";
 import { readJsonBody } from "./space";
 import { actionDecisionsForMessages } from "./approvals";
-import { audit, NotFoundError, VersionConflictError } from "./store";
+import { listRequests } from "./coordination";
+import { assertOwner, visibleSpaces } from "./household";
+import { audit, InvalidInputError, NotFoundError, VersionConflictError } from "./store";
 import { errorResponse, intSetting, iso, json, parseLimit, sha256Hex, UUID_RE } from "./util";
 import { pushWebhook, resolveWebhookFor } from "./webhook";
 
@@ -57,7 +59,19 @@ interface MessageRow {
   expires_at: number;
   pushed_at: number | null;
   acked_at: number | null;
+  deliver_at: number | null;
+  dispatched_at: number | null;
 }
+
+/** How far ahead a message can be scheduled. */
+const MAX_SCHEDULE_AHEAD_MS = 366 * 86_400_000;
+/**
+ * Types that can be scheduled: notes, questions, and proposals. Types that change shared state are excluded,
+ * because their permission and version checks have to happen when the change is made.
+ */
+const SCHEDULABLE_TYPES: ReadonlySet<string> = new Set(["fyi", "query_request", "action_proposal"]);
+/** SQL condition for "recipients can see this message" (alias m, now bound at the given parameter). */
+const deliveredBy = (param: string) => "(m.deliver_at IS NULL OR m.deliver_at <= " + param + ")";
 
 interface DeliveryRow {
   message_id: string;
@@ -127,6 +141,7 @@ export function messageOut(r: MessageRow) {
     created_at: iso(r.created_at),
     expires_at: iso(r.expires_at),
     acked_at: iso(r.acked_at),
+    deliver_at: iso(r.deliver_at),
   };
 }
 
@@ -148,8 +163,12 @@ function inboxMessageOut(r: InboxRow) {
     created_at: iso(r.created_at),
     expires_at: iso(r.expires_at),
     acked_at: iso(r.d_acked_at),
+    deliver_at: iso(r.deliver_at),
   };
 }
+
+/** True until a scheduled message is pushed or becomes visible in the recipient's inbox. */
+const isScheduled = (r: MessageRow, now = Date.now()) => r.deliver_at !== null && r.dispatched_at === null && r.deliver_at > now;
 
 function sendResult(r: MessageRow, deliveries: DeliveryRow[], duplicate: boolean) {
   return {
@@ -170,6 +189,8 @@ function sendResult(r: MessageRow, deliveries: DeliveryRow[], duplicate: boolean
       acked_at: iso(d.acked_at),
     })),
     duplicate,
+    deliver_at: iso(r.deliver_at),
+    scheduled: isScheduled(r),
     applied: r.applied_entity_type ? { entity_type: r.applied_entity_type, entity_id: r.applied_entity_id } : null,
     created_at: iso(r.created_at),
     expires_at: iso(r.expires_at),
@@ -184,7 +205,7 @@ async function getDeliveries(db: D1Database, messageId: string): Promise<Deliver
   return rows.results ?? [];
 }
 
-async function checkRateLimit(env: Env, actor: string, limit: number, now: number): Promise<number | null> {
+export async function checkRateLimit(env: Env, actor: string, limit: number, now: number): Promise<number | null> {
   const windowMs = 60_000;
   const windowStart = Math.floor(now / windowMs) * windowMs;
   const row = await env.DB.prepare(
@@ -226,6 +247,136 @@ function summarize(msg: MessageInput): string {
   }
 }
 
+/** Pushes a stored message to every recipient's webhook in parallel and records per-recipient and overall delivery. */
+async function fanOut(env: Env, id: string, recipients: string[], s: Settings) {
+  const db = env.DB;
+  const currentRow = await db.prepare("SELECT * FROM messages WHERE id = ?1").bind(id).first<MessageRow>();
+  const basePayload = currentRow ? messageOut(currentRow) : null;
+
+  const fanoutResults = await Promise.allSettled(
+    recipients.map(async (rId) => {
+      const target = await resolveWebhookFor(env, rId);
+      if (!target) {
+        await db
+          .prepare("UPDATE message_deliveries SET delivery = 'inbox_only' WHERE message_id = ?1 AND recipient_id = ?2")
+          .bind(id, rId)
+          .run();
+        return { recipientId: rId, delivery: "inbox_only" as const, httpStatus: null as number | null };
+      }
+      const pushBody = {
+        type: "botsync.message",
+        message: basePayload ? { ...basePayload, recipient_id: rId } : null,
+      };
+      const result = await pushWebhook(target, id, pushBody, s.webhookTimeoutMs);
+      const httpStatus = result.httpStatus ?? null;
+      if (result.delivered) {
+        await db
+          .prepare(
+            "UPDATE message_deliveries SET delivery = 'delivered', webhook_status = ?3, pushed_at = ?4, status = CASE WHEN status = 'pending' THEN 'pushed' ELSE status END WHERE message_id = ?1 AND recipient_id = ?2",
+          )
+          .bind(id, rId, httpStatus, Date.now())
+          .run();
+        return { recipientId: rId, delivery: "delivered" as const, httpStatus };
+      }
+      await db
+        .prepare("UPDATE message_deliveries SET delivery = 'failed', webhook_status = ?3 WHERE message_id = ?1 AND recipient_id = ?2")
+        .bind(id, rId, httpStatus)
+        .run();
+      return { recipientId: rId, delivery: "failed" as const, httpStatus };
+    }),
+  );
+
+  let anyDelivered = false;
+  let anyFailed = false;
+  let singleHttpStatus: number | null = null;
+  for (const r of fanoutResults) {
+    if (r.status === "fulfilled") {
+      if (r.value.delivery === "delivered") anyDelivered = true;
+      else if (r.value.delivery === "failed") anyFailed = true;
+      if (recipients.length === 1) singleHttpStatus = r.value.httpStatus;
+    } else {
+      anyFailed = true;
+    }
+  }
+
+  let aggDelivery: MessageRow["webhook_status"];
+  if (anyDelivered) {
+    aggDelivery = "delivered";
+    await db
+      .prepare(
+        "UPDATE messages SET webhook_status = 'delivered', webhook_http_status = ?2, pushed_at = ?3, status = CASE WHEN status = 'pending' THEN 'pushed' ELSE status END WHERE id = ?1",
+      )
+      .bind(id, singleHttpStatus, Date.now())
+      .run();
+  } else if (anyFailed) {
+    aggDelivery = "failed";
+    await db.prepare("UPDATE messages SET webhook_status = 'failed', webhook_http_status = ?2 WHERE id = ?1").bind(id, singleHttpStatus).run();
+  } else {
+    aggDelivery = "inbox_only";
+    await db.prepare("UPDATE messages SET webhook_status = 'inbox_only' WHERE id = ?1").bind(id).run();
+  }
+  return { aggDelivery, singleHttpStatus };
+}
+
+const DISPATCH_BATCH = 25;
+
+/**
+ * Pushes scheduled messages that are due. Runs from the cron trigger and after inbox polls. Each message is claimed
+ * with a conditional update first, so overlapping runs never push it twice. The inbox shows due messages either way.
+ */
+export async function dispatchDue(env: Env, now = Date.now()): Promise<number> {
+  const db = env.DB;
+  const s = settings(env);
+  const due = await db
+    .prepare(
+      "SELECT id, sender, thread_id FROM messages WHERE deliver_at IS NOT NULL AND dispatched_at IS NULL AND deliver_at <= ?1 AND expires_at > ?1 ORDER BY deliver_at ASC LIMIT ?2",
+    )
+    .bind(now, DISPATCH_BATCH)
+    .all<{ id: string; sender: string; thread_id: string }>();
+  let sent = 0;
+  for (const m of due.results ?? []) {
+    // Moving seq to the end keeps the message ahead of any inbox cursor a recipient saved while it was hidden.
+    const claim = await db
+      .prepare("UPDATE messages SET dispatched_at = ?2, seq = (SELECT MAX(seq) + 1 FROM messages) WHERE id = ?1 AND dispatched_at IS NULL")
+      .bind(m.id, now)
+      .run();
+    if (claim.meta.changes === 0) continue;
+    // Someone may have already read and acknowledged it from their inbox.
+    const recipients = (await getDeliveries(db, m.id)).filter((d) => d.status !== "acked").map((d) => d.recipient_id);
+    if (recipients.length > 0) await fanOut(env, m.id, recipients, s);
+    await audit(db, { id: m.sender, kind: "bot" }, "message.deliver", "message", m.id, "Delivered a scheduled message", { thread_id: m.thread_id, recipients });
+    sent += 1;
+  }
+  return sent;
+}
+
+/** GET /api/bot/messages/scheduled: the caller's own messages that have not been delivered yet. */
+export async function handleScheduledList(env: Env, member: AuthenticatedMember): Promise<Response> {
+  const rows = await env.DB
+    .prepare("SELECT * FROM messages WHERE sender = ?1 AND deliver_at > ?2 AND dispatched_at IS NULL ORDER BY deliver_at ASC LIMIT 100")
+    .bind(member.id, Date.now())
+    .all<MessageRow>();
+  return json(200, { messages: (rows.results ?? []).map(messageOut) });
+}
+
+/** DELETE /api/bot/messages/:id: the sender cancels a scheduled message before it is delivered. */
+export async function handleScheduledCancel(env: Env, member: AuthenticatedMember, id: string): Promise<Response> {
+  const db = env.DB;
+  const row = UUID_RE.test(id) ? await db.prepare("SELECT * FROM messages WHERE id = ?1 AND sender = ?2").bind(id, member.id).first<MessageRow>() : null;
+  if (!row) return errorResponse(404, "not_found", "message not found");
+  const removed = await db
+    .prepare("DELETE FROM messages WHERE id = ?1 AND deliver_at > ?2 AND dispatched_at IS NULL")
+    .bind(id, Date.now())
+    .run();
+  if (removed.meta.changes === 0) return errorResponse(409, "already_delivered", "only a scheduled message that has not been delivered can be cancelled");
+  await db.batch([
+    db.prepare("DELETE FROM message_deliveries WHERE message_id = ?1").bind(id),
+    db.prepare("DELETE FROM threads WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = ?1)").bind(row.thread_id),
+  ]);
+  await audit(db, { id: member.id, kind: "bot" }, "message.cancel", "message", id, "Cancelled a scheduled message");
+  return json(200, { cancelled: true, id });
+}
+
 export async function handleSend(request: Request, env: Env, member: AuthenticatedMember, s: Settings): Promise<Response> {
   const parsed = await readJsonBody(request, messageSchema);
   if (!parsed.ok) return parsed.response;
@@ -239,6 +390,17 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
   }
   if (msg.ttl_seconds !== undefined && msg.ttl_seconds > s.maxTtlSeconds) {
     return errorResponse(400, "invalid_request", "ttl_seconds exceeds the maximum of " + s.maxTtlSeconds);
+  }
+
+  // A deliver_at that is already due means "now".
+  const requestedAt = msg.deliver_at === undefined ? null : Date.parse(msg.deliver_at);
+  const deliverAt = requestedAt !== null && requestedAt > now ? requestedAt : null;
+  if (deliverAt !== null) {
+    if (!SCHEDULABLE_TYPES.has(msg.type)) {
+      return errorResponse(400, "invalid_request", "deliver_at is only supported for " + [...SCHEDULABLE_TYPES].join(", "));
+    }
+    if (deliverAt - now > MAX_SCHEDULE_AHEAD_MS) return errorResponse(400, "invalid_request", "deliver_at can be at most one year ahead");
+    if (msg.thread_id !== undefined) return errorResponse(400, "invalid_request", "a scheduled message always starts a new thread; omit thread_id");
   }
 
   // ---- resolve target recipients ----
@@ -309,6 +471,10 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
     if (plannerScopeErr) return plannerScopeErr;
   }
 
+  if ((msg.type === "plan_update" || msg.type === "propose_event") && msg.payload.owner) {
+    await assertOwner(env, "payload.owner", msg.payload.owner);
+  }
+
   const retry = await checkRateLimit(env, sender, s.rateLimitPerMinute, now);
   if (retry !== null) return errorResponse(429, "rate_limited", "rate limit exceeded", { "Retry-After": String(retry) });
 
@@ -323,6 +489,8 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
       msg.hop_count ?? null,
       msg.no_reply ?? null,
       msg.requires_owner_confirmation ?? null,
+      // Appended only when set, so retries of messages stored before deliver_at existed still match.
+      ...(msg.deliver_at === undefined ? [] : [msg.deliver_at]),
     ]),
   );
 
@@ -353,6 +521,11 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
     if (!(await isThreadParticipant(db, threadId, sender))) {
       return errorResponse(404, "not_found", "thread not found");
     }
+    const waiting = await db
+      .prepare("SELECT 1 AS ok FROM messages WHERE thread_id = ?1 AND deliver_at > ?2 LIMIT 1")
+      .bind(threadId, now)
+      .first<{ ok: number }>();
+    if (waiting) return errorResponse(409, "thread_scheduled", "this thread starts with a scheduled message that has not been delivered yet");
     const st = threadStatus(thread, now);
     if (st === "resolved") return errorResponse(409, "thread_resolved", "thread is resolved; start a new thread");
     if (st === "expired") return errorResponse(409, "thread_expired", "thread has expired; start a new thread");
@@ -398,7 +571,7 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
   }
 
   const ttl = msg.ttl_seconds ?? s.defaultTtlSeconds;
-  const expiresAt = now + ttl * 1000;
+  const expiresAt = (deliverAt ?? now) + ttl * 1000;
   // Broadcasts default no_reply: true unless explicitly set no_reply: false to prevent N^2 reply storms.
   const noReply = msg.no_reply !== undefined ? (msg.no_reply ? 1 : 0) : isBroadcast ? 1 : 0;
   // Server-enforced safety invariant: every action_proposal requires the receiving bot's owner to confirm,
@@ -407,10 +580,10 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
 
   const insert = await db
     .prepare(
-      "INSERT INTO messages (id, sender, recipient, idempotency_key, payload_hash, type, payload, thread_id, hop_count, no_reply, requires_owner_confirmation, status, webhook_status, created_at, expires_at) " +
-        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', 'not_attempted', ?12, ?13) ON CONFLICT (sender, idempotency_key) DO NOTHING",
+      "INSERT INTO messages (id, sender, recipient, idempotency_key, payload_hash, type, payload, thread_id, hop_count, no_reply, requires_owner_confirmation, status, webhook_status, created_at, expires_at, deliver_at) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'pending', 'not_attempted', ?12, ?13, ?14) ON CONFLICT (sender, idempotency_key) DO NOTHING",
     )
-    .bind(id, sender, recipientCol, msg.idempotency_key, payloadHash, msg.type, payloadJson, threadId, hop, noReply, needsConfirm, now, expiresAt)
+    .bind(id, sender, recipientCol, msg.idempotency_key, payloadHash, msg.type, payloadJson, threadId, hop, noReply, needsConfirm, now, expiresAt, deliverAt)
     .run();
   if (insert.meta.changes === 0) {
     const winner = await db
@@ -443,6 +616,18 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
   );
   await db.batch(batchStmts);
 
+  if (deliverAt !== null) {
+    await audit(db, { id: sender, kind: "bot" }, "message.schedule", "message", id, "Scheduled a message for " + iso(deliverAt), {
+      type: msg.type,
+      to: recipientCol,
+      recipients,
+      thread_id: threadId,
+    });
+    const scheduled = await db.prepare("SELECT * FROM messages WHERE id = ?1").bind(id).first<MessageRow>();
+    if (!scheduled) return errorResponse(500, "internal_error", "internal error");
+    return json(202, sendResult(scheduled, await getDeliveries(db, id), false));
+  }
+
   // ---- apply structured updates to shared state ----
   let applyError: Response | null = null;
   try {
@@ -456,6 +641,8 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
   } catch (e) {
     if (e instanceof SpaceAccessError) {
       applyError = errorResponse(403, e.code, e.message + " (message was still delivered)", {}, e.extra);
+    } else if (e instanceof InvalidInputError) {
+      applyError = errorResponse(400, "invalid_request", e.message + " (message was still delivered)");
     } else if (e instanceof NotFoundError) {
       applyError = errorResponse(404, "not_found", e.message + " (message was still delivered)");
     } else if (e instanceof VersionConflictError) {
@@ -469,72 +656,7 @@ export async function handleSend(request: Request, env: Env, member: Authenticat
     }
   }
 
-  // ---- parallel webhook fan-out across recipients ----
-  const currentRow = await db.prepare("SELECT * FROM messages WHERE id = ?1").bind(id).first<MessageRow>();
-  const basePayload = currentRow ? messageOut(currentRow) : null;
-
-  const fanoutResults = await Promise.allSettled(
-    recipients.map(async (rId) => {
-      const target = await resolveWebhookFor(env, rId);
-      if (!target) {
-        await db
-          .prepare("UPDATE message_deliveries SET delivery = 'inbox_only' WHERE message_id = ?1 AND recipient_id = ?2")
-          .bind(id, rId)
-          .run();
-        return { recipientId: rId, delivery: "inbox_only" as const, httpStatus: null as number | null };
-      }
-      const pushBody = {
-        type: "botsync.message",
-        message: basePayload ? { ...basePayload, recipient_id: rId } : null,
-      };
-      const result = await pushWebhook(target, id, pushBody, s.webhookTimeoutMs);
-      const httpStatus = result.httpStatus ?? null;
-      if (result.delivered) {
-        await db
-          .prepare(
-            "UPDATE message_deliveries SET delivery = 'delivered', webhook_status = ?3, pushed_at = ?4, status = CASE WHEN status = 'pending' THEN 'pushed' ELSE status END WHERE message_id = ?1 AND recipient_id = ?2",
-          )
-          .bind(id, rId, httpStatus, Date.now())
-          .run();
-        return { recipientId: rId, delivery: "delivered" as const, httpStatus };
-      }
-      await db
-        .prepare("UPDATE message_deliveries SET delivery = 'failed', webhook_status = ?3 WHERE message_id = ?1 AND recipient_id = ?2")
-        .bind(id, rId, httpStatus)
-        .run();
-      return { recipientId: rId, delivery: "failed" as const, httpStatus };
-    }),
-  );
-
-  let anyDelivered = false;
-  let anyFailed = false;
-  let singleHttpStatus: number | null = null;
-  for (const r of fanoutResults) {
-    if (r.status === "fulfilled") {
-      if (r.value.delivery === "delivered") anyDelivered = true;
-      else if (r.value.delivery === "failed") anyFailed = true;
-      if (recipients.length === 1) singleHttpStatus = r.value.httpStatus;
-    } else {
-      anyFailed = true;
-    }
-  }
-
-  let aggDelivery: MessageRow["webhook_status"];
-  if (anyDelivered) {
-    aggDelivery = "delivered";
-    await db
-      .prepare(
-        "UPDATE messages SET webhook_status = 'delivered', webhook_http_status = ?2, pushed_at = ?3, status = CASE WHEN status = 'pending' THEN 'pushed' ELSE status END WHERE id = ?1",
-      )
-      .bind(id, singleHttpStatus, Date.now())
-      .run();
-  } else if (anyFailed) {
-    aggDelivery = "failed";
-    await db.prepare("UPDATE messages SET webhook_status = 'failed', webhook_http_status = ?2 WHERE id = ?1").bind(id, singleHttpStatus).run();
-  } else {
-    aggDelivery = "inbox_only";
-    await db.prepare("UPDATE messages SET webhook_status = 'inbox_only' WHERE id = ?1").bind(id).run();
-  }
+  const { aggDelivery, singleHttpStatus } = await fanOut(env, id, recipients, s);
 
   await audit(
     db,
@@ -594,7 +716,9 @@ export async function handleInbox(url: URL, env: Env, member: AuthenticatedMembe
   const rows = await env.DB.prepare(
     "SELECT m.*, d.recipient_id AS d_recipient_id, d.status AS d_status, d.delivery AS d_delivery, d.acked_at AS d_acked_at " +
       "FROM messages m INNER JOIN message_deliveries d ON d.message_id = m.id " +
-      "WHERE d.recipient_id = ?1 AND (?2 = 1 OR d.status IN ('pending', 'pushed')) AND m.expires_at > ?3 AND m.seq > ?4 " +
+      "WHERE d.recipient_id = ?1 AND (?2 = 1 OR d.status IN ('pending', 'pushed')) AND m.expires_at > ?3 AND m.seq > ?4 AND " +
+      deliveredBy("?3") +
+      " " +
       "AND (?5 IS NULL OR m.thread_id = ?5) AND (?6 IS NULL OR m.type = ?6) ORDER BY m.seq ASC LIMIT ?7",
   )
     .bind(member.id, includeAcked ? 1 : 0, Date.now(), cursor, threadId, type, limit + 1)
@@ -629,9 +753,10 @@ export async function handleAck(env: Env, member: AuthenticatedMember, id: strin
   const row = await env.DB.prepare(
     "SELECT m.id, m.type, m.thread_id, m.expires_at, d.status AS d_status, d.acked_at AS d_acked_at " +
       "FROM messages m INNER JOIN message_deliveries d ON d.message_id = m.id " +
-      "WHERE m.id = ?1 AND d.recipient_id = ?2",
+      "WHERE m.id = ?1 AND d.recipient_id = ?2 AND " +
+      deliveredBy("?3"),
   )
-    .bind(id, member.id)
+    .bind(id, member.id, now)
     .first<{
       id: string;
       type: string;
@@ -692,9 +817,11 @@ async function isThreadParticipant(db: D1Database, threadId: string, memberId: s
     .prepare(
       "SELECT 1 AS ok FROM messages m " +
         "LEFT JOIN message_deliveries d ON d.message_id = m.id AND d.recipient_id = ?2 " +
-        "WHERE m.thread_id = ?1 AND (m.sender = ?2 OR d.recipient_id IS NOT NULL) LIMIT 1",
+        "WHERE m.thread_id = ?1 AND (m.sender = ?2 OR (d.recipient_id IS NOT NULL AND " +
+        deliveredBy("?3") +
+        ")) LIMIT 1",
     )
-    .bind(threadId, memberId)
+    .bind(threadId, memberId, Date.now())
     .first<{ ok: number }>();
   return row !== null;
 }
@@ -707,9 +834,11 @@ export async function handleThreadGet(env: Env, id: string, memberId?: string): 
     const rows = await env.DB.prepare(
       "SELECT DISTINCT m.* FROM messages m " +
         "LEFT JOIN message_deliveries d ON d.message_id = m.id AND d.recipient_id = ?2 " +
-        "WHERE m.thread_id = ?1 AND (m.sender = ?2 OR d.recipient_id IS NOT NULL) ORDER BY m.seq ASC LIMIT 500",
+        "WHERE m.thread_id = ?1 AND (m.sender = ?2 OR (d.recipient_id IS NOT NULL AND " +
+        deliveredBy("?3") +
+        ")) ORDER BY m.seq ASC LIMIT 500",
     )
-      .bind(id, memberId)
+      .bind(id, memberId, Date.now())
       .all<MessageRow>();
     const visible = rows.results ?? [];
     if (visible.length === 0) return errorResponse(404, "not_found", "thread not found");
@@ -819,7 +948,9 @@ export async function handleThreadsList(url: URL, env: Env, memberId?: string): 
       "SELECT * FROM threads WHERE " +
         where +
         " AND EXISTS (SELECT 1 FROM messages m LEFT JOIN message_deliveries d ON d.message_id = m.id AND d.recipient_id = ?3 " +
-        "WHERE m.thread_id = threads.id AND (m.sender = ?3 OR d.recipient_id IS NOT NULL)) " +
+        "WHERE m.thread_id = threads.id AND (m.sender = ?3 OR (d.recipient_id IS NOT NULL AND " +
+        deliveredBy("?1") +
+        "))) " +
         "ORDER BY updated_at DESC LIMIT ?2",
     )
       .bind(now, limit, memberId)
@@ -853,15 +984,18 @@ export async function handleThreadResolve(request: Request, env: Env, actor: { i
 }
 
 export async function handleWhoami(env: Env, member: AuthenticatedMember): Promise<Response> {
-  const [inboxRow, activeMembers, myHook] = await Promise.all([
+  const readsPlanners = member.scopes.includes("planners:read");
+  const [inboxRow, activeMembers, myHook, requests] = await Promise.all([
     env.DB.prepare(
       "SELECT COUNT(*) AS n FROM message_deliveries d INNER JOIN messages m ON m.id = d.message_id " +
-        "WHERE d.recipient_id = ?1 AND d.status IN ('pending', 'pushed') AND m.expires_at > ?2",
+        "WHERE d.recipient_id = ?1 AND d.status IN ('pending', 'pushed') AND m.expires_at > ?2 AND " +
+        deliveredBy("?2"),
     )
       .bind(member.id, Date.now())
       .first<{ n: number }>(),
     listActiveMembers(env),
     resolveWebhookFor(env, member.id),
+    readsPlanners ? visibleSpaces(env.DB, member).then((filter) => listRequests(env.DB, filter, "open", member.id, 100)) : [],
   ]);
 
   const memberSummaries = await Promise.all(
@@ -880,6 +1014,7 @@ export async function handleWhoami(env: Env, member: AuthenticatedMember): Promi
     scopes: member.scopes,
     webhook_configured: myHook !== null,
     pending_inbox_count: inboxRow?.n ?? 0,
+    open_request_count: requests.length,
     members: memberSummaries,
   };
 

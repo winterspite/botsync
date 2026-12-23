@@ -14,10 +14,17 @@ import {
   parseMemberId,
   parsePeerId,
 } from "./pairing";
+import { handleBatch } from "./batch";
+import { handleCalendar } from "./calendar";
+import { handleCoordination } from "./coordination";
+import { handleMeals } from "./meals";
 import {
   cleanup,
+  dispatchDue,
   handleAck,
   handleInbox,
+  handleScheduledCancel,
+  handleScheduledList,
   handleSend,
   handleSentStatus,
   handleThreadGet,
@@ -27,6 +34,7 @@ import {
   settings,
 } from "./messages";
 import { handlePolls } from "./polls";
+import { handleSpacePresetCreate, handleSpacePresetsList } from "./presets";
 import { handleBotSharingRulesGet, handleSharingRuleDelete, handleSharingRulePut, handleSharingRulesList } from "./sharing-rules";
 import {
   handlePublicSnapshotGet,
@@ -47,7 +55,7 @@ import {
   handleSpacesList,
 } from "./spaces";
 import { spaceIdSchema } from "./schemas";
-import { NotFoundError, VersionConflictError, type Actor } from "./store";
+import { InvalidInputError, NotFoundError, VersionConflictError, type Actor } from "./store";
 import { errorResponse, htmlResponse, jsResponse, json, methodNotAllowed, UUID_RE } from "./util";
 import { APP_JS, INDEX_HTML, UI_CSP } from "./ui";
 
@@ -71,6 +79,18 @@ function crossSiteWrite(request: Request, url: URL): boolean {
   return false;
 }
 
+/** Shared-space routes served to both bots (/api/bot) and signed-in humans (/api). Each returns null when the path is not its own. */
+const RESOURCE_HANDLERS = [handlePolls, handleMeals, handleCoordination, handleCalendar, handleBatch, handleSpace];
+
+/** Pushes scheduled messages that are due. Failures are logged; the next cron run or inbox poll continues. */
+function dispatchInBackground(env: Env, ctx: ExecutionContext): void {
+  ctx.waitUntil(
+    dispatchDue(env).catch((e: unknown) => {
+      console.error(JSON.stringify({ message: "scheduled delivery failed", error: e instanceof Error ? e.name : "unknown" }));
+    }),
+  );
+}
+
 async function healthResponse(env: Env): Promise<Response> {
   let dbOk: boolean;
   try {
@@ -86,7 +106,7 @@ async function healthResponse(env: Env): Promise<Response> {
   });
 }
 
-async function routeBot(request: Request, env: Env, url: URL): Promise<Response> {
+async function routeBot(request: Request, env: Env, url: URL, ctx: ExecutionContext): Promise<Response> {
   const path = url.pathname.replace(/\/+$/, "");
   const method = request.method.toUpperCase();
 
@@ -125,13 +145,19 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
     if (method !== "POST") return methodNotAllowed("POST");
     return handleSend(request, env, member, settings(env));
   }
+  if (path === "/api/bot/messages/scheduled") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handleScheduledList(env, member);
+  }
   let m = /^\/api\/bot\/messages\/([^/]+)$/.exec(path);
   if (m && m[1]) {
-    if (method !== "GET") return methodNotAllowed("GET");
+    if (method === "DELETE") return handleScheduledCancel(env, member, m[1]);
+    if (method !== "GET") return methodNotAllowed("GET, DELETE");
     return handleSentStatus(env, member, m[1]);
   }
   if (path === "/api/bot/inbox") {
     if (method !== "GET") return methodNotAllowed("GET");
+    dispatchInBackground(env, ctx);
     return handleInbox(url, env, member);
   }
   m = /^\/api\/bot\/inbox\/([^/]+)\/ack$/.exec(path);
@@ -171,11 +197,10 @@ async function routeBot(request: Request, env: Env, url: URL): Promise<Response>
   }
 
   const botActor: Actor = { id: member.id, kind: "bot", name: member.display_name };
-  const botPoll = await handlePolls(request, env, botActor, "/api/bot", url, member.scopes, member);
-  if (botPoll) return botPoll;
-
-  const space = await handleSpace(request, env, botActor, "/api/bot", url, member.scopes, member);
-  if (space) return space;
+  for (const handle of RESOURCE_HANDLERS) {
+    const res = await handle(request, env, botActor, "/api/bot", url, member.scopes, member);
+    if (res) return res;
+  }
   return errorResponse(404, "not_found", "not found");
 }
 
@@ -269,6 +294,15 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
     if (method === "POST") return handleSpaceCreate(request, env, { id: auth.email, kind: "human" });
     return methodNotAllowed("GET, POST");
   }
+  if (path === "/api/space-presets") {
+    if (method !== "GET") return methodNotAllowed("GET");
+    return handleSpacePresetsList(env);
+  }
+  const spp = /^\/api\/space-presets\/([a-z-]+)$/.exec(path);
+  if (spp && spp[1]) {
+    if (method !== "POST") return methodNotAllowed("POST");
+    return handleSpacePresetCreate(request, env, { id: auth.email, kind: "human" }, spp[1]);
+  }
   const spm = /^\/api\/spaces\/([^/]+)\/members\/([^/]+)$/.exec(path);
   if (spm && spm[1] && spm[2]) {
     const sid = safeDecode(spm[1]);
@@ -345,17 +379,18 @@ async function routeUi(request: Request, env: Env, url: URL): Promise<Response> 
     return methodNotAllowed("GET, POST");
   }
 
-  // Space-scoped date/option polls (Human Access UI)
   const humanActor: Actor = { id: auth.email, kind: "human" };
-  const poll = await handlePolls(request, env, humanActor, "/api", url);
-  if (poll) return poll;
-
-  const space = await handleSpace(request, env, humanActor, "/api", url);
-  if (space) return space;
+  for (const handle of RESOURCE_HANDLERS) {
+    const res = await handle(request, env, humanActor, "/api", url);
+    if (res) return res;
+  }
   return errorResponse(404, "not_found", "not found");
 }
 
-async function route(request: Request, env: Env): Promise<Response> {
+/** Optional frequent trigger that delivers scheduled messages on time. See wrangler.toml.example. */
+const DISPATCH_CRON = "*/5 * * * *";
+
+async function route(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method.toUpperCase();
@@ -370,16 +405,17 @@ async function route(request: Request, env: Env): Promise<Response> {
     return handlePublicSnapshotGet(request, env, snapMatch[1]);
   }
   // Everything under /api/bot/ is the token-authenticated bot API (Cloudflare Access bypass path).
-  if (path === "/api/bot" || path.startsWith("/api/bot/")) return routeBot(request, env, url);
+  if (path === "/api/bot" || path.startsWith("/api/bot/")) return routeBot(request, env, url, ctx);
   return routeUi(request, env, url);
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     try {
-      return await route(request, env);
+      return await route(request, env, ctx);
     } catch (e) {
       if (e instanceof NotFoundError) return errorResponse(404, "not_found", e.message);
+      if (e instanceof InvalidInputError) return errorResponse(400, "invalid_request", e.message);
       if (e instanceof VersionConflictError) {
         return errorResponse(409, "version_conflict", "expected_version does not match the current version", {}, {
           entity_type: e.entityType,
@@ -391,7 +427,10 @@ export default {
       return errorResponse(500, "internal_error", "internal error");
     }
   },
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    dispatchInBackground(env, ctx);
+    // The frequent trigger only delivers scheduled messages; cleanup stays on the hourly one.
+    if (controller.cron === DISPATCH_CRON) return;
     ctx.waitUntil(
       cleanup(env).catch((e: unknown) => {
         console.error(JSON.stringify({ message: "cleanup failed", error: e instanceof Error ? e.name : "unknown" }));

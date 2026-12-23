@@ -1,3 +1,4 @@
+import { createExecutionContext } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { HOOK_A, HOOK_B, HOOK_SECRET_A, PEER_A_TOKEN, PEER_A_TOKEN_NEXT, PEER_B_TOKEN } from "./fixtures";
@@ -42,10 +43,10 @@ describe("health", () => {
   });
   it("reports unconfigured bot API and returns 503 on bot routes", async () => {
     const bare = { ...env, PEER_A_TOKEN: undefined, PEER_B_TOKEN: undefined } as Env;
-    const h = await worker.fetch(new Request("https://x.test/api/bot/health"), bare);
+    const h = await worker.fetch(new Request("https://x.test/api/bot/health"), bare, createExecutionContext());
     expect(h.status).toBe(200);
     expect(await h.json()).toMatchObject({ ok: true, bot_api_configured: false });
-    const r = await worker.fetch(new Request("https://x.test/api/bot/inbox", { headers: { Authorization: "Bearer " + PEER_A_TOKEN } }), bare);
+    const r = await worker.fetch(new Request("https://x.test/api/bot/inbox", { headers: { Authorization: "Bearer " + PEER_A_TOKEN } }), bare, createExecutionContext());
     expect(r.status).toBe(503);
   });
 });
@@ -164,6 +165,7 @@ describe("webhook push", () => {
         body: JSON.stringify(msg("fyi", { text: "hello" })),
       }),
       noHook,
+      createExecutionContext(),
     );
     expect(res.status).toBe(202);
     expect((await res.json<{ delivery: string }>()).delivery).toBe("inbox_only");
@@ -179,6 +181,7 @@ describe("webhook push", () => {
         body: JSON.stringify(msg("fyi", { text: "hello" })),
       }),
       bad,
+      createExecutionContext(),
     );
     expect(res.status).toBe(202);
     expect((await res.json<{ delivery: string }>()).delivery).toBe("inbox_only");

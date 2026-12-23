@@ -217,12 +217,14 @@ export async function handleSpacesList(env: Env): Promise<Response> {
   return json(200, { spaces: (rows.results ?? []).map((r) => spaceOut(r, counts)) });
 }
 
-export async function handleSpaceCreate(request: Request, env: Env, actor: Actor): Promise<Response> {
-  const parsed = await readJsonBody(request, spaceCreateBody);
-  if (!parsed.ok) return parsed.response;
-  const { name, id: requestedId, description, icon } = parsed.value;
+/** Creates a space, or returns null when the requested id is taken. */
+export async function createSpace(
+  env: Env,
+  actor: Actor,
+  { name, id: requestedId, description, icon }: { name: string; id?: string; description?: string | null; icon?: string | null },
+) {
   const id = await allocateSpaceId(env.DB, requestedId, name);
-  if (!id) return errorResponse(409, "space_exists", "a space with that id already exists");
+  if (!id) return null;
 
   const now = Date.now();
   await env.DB.prepare(
@@ -232,9 +234,14 @@ export async function handleSpaceCreate(request: Request, env: Env, actor: Actor
     .run();
 
   await audit(env.DB, actor, "space.create", "space", id, 'Created space "' + name + '"', { space_id: id, name });
-  const row = await requireSpaceRow(env.DB, id);
-  const counts = await getSpaceCounts(env.DB);
-  return json(201, { space: spaceOut(row, counts) });
+  return spaceOut(await requireSpaceRow(env.DB, id), await getSpaceCounts(env.DB));
+}
+
+export async function handleSpaceCreate(request: Request, env: Env, actor: Actor): Promise<Response> {
+  const parsed = await readJsonBody(request, spaceCreateBody);
+  if (!parsed.ok) return parsed.response;
+  const space = await createSpace(env, actor, parsed.value);
+  return space ? json(201, { space }) : errorResponse(409, "space_exists", "a space with that id already exists");
 }
 
 export async function handleSpacePatch(request: Request, env: Env, actor: Actor, spaceId: string): Promise<Response> {
@@ -275,25 +282,32 @@ export async function handleSpaceDelete(url: URL, env: Env, actor: Actor, spaceI
     return errorResponse(400, "cannot_delete_default_space", "the default space cannot be deleted");
   }
 
-  const [listCnt, plannerCnt, trackerCnt, pollCnt] = await Promise.all([
+  const [listCnt, plannerCnt, trackerCnt, pollCnt, householdCnt] = await Promise.all([
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM lists WHERE space_id = ?1").bind(spaceId).first<{ cnt: number }>(),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM planners WHERE space_id = ?1").bind(spaceId).first<{ cnt: number }>(),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM trackers WHERE space_id = ?1").bind(spaceId).first<{ cnt: number }>(),
     env.DB.prepare("SELECT COUNT(*) AS cnt FROM polls WHERE space_id = ?1").bind(spaceId).first<{ cnt: number }>(),
+    env.DB.prepare(
+      "SELECT (SELECT COUNT(*) FROM meal_plans WHERE space_id = ?1) + (SELECT COUNT(*) FROM meal_requests WHERE space_id = ?1) + (SELECT COUNT(*) FROM meal_favourites WHERE space_id = ?1) + " +
+        "(SELECT COUNT(*) FROM availability_blocks WHERE space_id = ?1) + (SELECT COUNT(*) FROM household_requests WHERE space_id = ?1) AS cnt",
+    )
+      .bind(spaceId)
+      .first<{ cnt: number }>(),
   ]);
   const lists = Number(listCnt?.cnt ?? 0);
   const planners = Number(plannerCnt?.cnt ?? 0);
   const trackers = Number(trackerCnt?.cnt ?? 0);
   const polls = Number(pollCnt?.cnt ?? 0);
+  const household = Number(householdCnt?.cnt ?? 0);
   const force = url.searchParams.get("force") === "true";
 
-  if (!force && (lists > 0 || planners > 0 || trackers > 0 || polls > 0)) {
+  if (!force && (lists > 0 || planners > 0 || trackers > 0 || polls > 0 || household > 0)) {
     return errorResponse(
       409,
       "space_not_empty",
-      "space still contains lists, planners, trackers, or polls; pass ?force=true to delete everything inside it",
+      "space still contains lists, planners, trackers, polls, meals, or requests; pass ?force=true to delete everything inside it",
       {},
-      { list_count: lists, planner_count: planners, tracker_count: trackers, poll_count: polls },
+      { list_count: lists, planner_count: planners, tracker_count: trackers, poll_count: polls, household_count: household },
     );
   }
 
@@ -312,6 +326,11 @@ export async function handleSpaceDelete(url: URL, env: Env, actor: Actor, spaceI
     env.DB.prepare("DELETE FROM poll_votes WHERE poll_id IN (SELECT id FROM polls WHERE space_id = ?1)").bind(spaceId),
     env.DB.prepare("DELETE FROM poll_options WHERE poll_id IN (SELECT id FROM polls WHERE space_id = ?1)").bind(spaceId),
     env.DB.prepare("DELETE FROM polls WHERE space_id = ?1").bind(spaceId),
+    env.DB.prepare("DELETE FROM meal_plans WHERE space_id = ?1").bind(spaceId),
+    env.DB.prepare("DELETE FROM meal_requests WHERE space_id = ?1").bind(spaceId),
+    env.DB.prepare("DELETE FROM meal_favourites WHERE space_id = ?1").bind(spaceId),
+    env.DB.prepare("DELETE FROM availability_blocks WHERE space_id = ?1").bind(spaceId),
+    env.DB.prepare("DELETE FROM household_requests WHERE space_id = ?1").bind(spaceId),
     env.DB.prepare("DELETE FROM space_snapshots WHERE space_id = ?1").bind(spaceId),
     env.DB.prepare("DELETE FROM space_members WHERE space_id = ?1").bind(spaceId),
     env.DB.prepare("DELETE FROM spaces WHERE id = ?1").bind(spaceId),

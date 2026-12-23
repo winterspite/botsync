@@ -1,6 +1,7 @@
 // Applies structured bot messages to shared Lists / Planners / Trackers with per-space role enforcement.
 import type { AuthenticatedMember } from "./auth";
 import type { MessageInput } from "./schemas";
+import { requiredRoleForPlannerPatch } from "./space";
 import { assertSpaceRole, DEFAULT_SPACE_ID, spaceExists } from "./spaces";
 import * as store from "./store";
 import { NotFoundError, type Actor } from "./store";
@@ -96,22 +97,20 @@ export async function applyMessage(
         ends_at: p.ends_at,
         location: p.location,
         status: p.status,
+        owner: p.owner,
+        parent_id: p.parent_id,
       });
       return { entity_type: "planner", entity_id: r.id };
     }
     const plannerId = p.planner_id as string;
     const spaceId = await store.getPlannerSpaceId(db, plannerId);
     if (p.action === "update") {
-      const reqRole =
-        p.title !== undefined || p.starts_at !== undefined || p.ends_at !== undefined || p.location !== undefined
-          ? "edit"
-          : "use";
-      await assertSpaceRole(db, member, spaceId, reqRole);
+      await assertSpaceRole(db, member, spaceId, requiredRoleForPlannerPatch(p));
       await store.patchPlanner(
         db,
         actor,
         plannerId,
-        { title: p.title, notes: p.notes, starts_at: p.starts_at, ends_at: p.ends_at, location: p.location, status: p.status },
+        { title: p.title, notes: p.notes, starts_at: p.starts_at, ends_at: p.ends_at, location: p.location, status: p.status, owner: p.owner, parent_id: p.parent_id },
         p.expected_version,
       );
       return { entity_type: "planner", entity_id: plannerId };
@@ -163,6 +162,7 @@ export async function applyMessage(
       ends_at: p.ends_at,
       location: p.location,
       notes: p.notes,
+      owner: p.owner,
       status: "proposed",
     });
     return { entity_type: "planner", entity_id: r.id };
